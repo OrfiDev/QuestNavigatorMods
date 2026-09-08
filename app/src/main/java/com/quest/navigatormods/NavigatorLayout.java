@@ -1,0 +1,711 @@
+package com.quest.navigatormods;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.util.Log;
+
+import org.luckypray.dexkit.DexKitBridge;
+import org.luckypray.dexkit.query.FindClass;
+import org.luckypray.dexkit.query.FindMethod;
+import org.luckypray.dexkit.query.enums.StringMatchType;
+import org.luckypray.dexkit.query.matchers.ClassMatcher;
+import org.luckypray.dexkit.query.matchers.MethodMatcher;
+import org.luckypray.dexkit.result.MethodData;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
+
+/**
+ * Grid density, page speed, expanded labelled sidebar, hidden tabs and bottom-bar buttons.
+ *
+ * <p>Every hook is located by a source marker string Library retains (DexKit) and validated by
+ * shape, never by obfuscated name. Each part installs independently: an unsupported one logs and
+ * keeps the original behaviour.
+ */
+final class NavigatorLayout {
+    private static final String TAG = QuestNavigatorMods.TAG;
+    private static final float LABELLED_WIDTH = 196f;
+    private static final float COLLAPSED_WIDTH = 56f;
+    // Added to the 118 dp the sidebar already drops its rows by, when they are pinned to the top.
+    private static final float ROW_DROP = 120f;
+
+    private final QuestNavigatorMods module;
+    private final SharedPreferences settings;
+    private ClassLoader loader;
+    private final ThreadLocal<Object[]> sideNavigation = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> libraryRendering = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> widenSidebar = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> labelSidebarButton = new ThreadLocal<>();
+    private final Map<Object, Object[]> sidebarContent = Collections.synchronizedMap(new WeakHashMap<>());
+    private final Set<Object> librarySidebars = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    private final Set<Object> libraryMenuAnchors = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+    NavigatorLayout(QuestNavigatorMods module, SharedPreferences settings) {
+        this.module = module;
+        this.settings = settings;
+    }
+
+    void install(ClassLoader loader) {
+        this.loader = loader;
+        long started = System.currentTimeMillis();
+        try {
+            System.loadLibrary("dexkit");
+            // Read the dex Library already has mapped rather than opening its APK again.
+            try (DexKitBridge dex = DexKitBridge.create(loader, true)) {
+                part("grid", () -> grid(dex));
+                part("page speed", () -> pageSpeed(dex));
+                part("tabs", () -> tabs(dex));
+                part("sidebar", () -> sidebar(dex));
+                part("bottom bar", () -> bottomBar(dex));
+                part("hiding any app", () -> unlockHiding(dex));
+            }
+        } catch (Throwable error) {
+            module.say(Log.ERROR, TAG, "Layout hooks unavailable", error);
+        }
+        // Library cannot start until this returns, so a slow start shows up here first.
+        module.say(Log.INFO, TAG, "Layout hooks took " + (System.currentTimeMillis() - started) + " ms");
+    }
+
+    private interface Part { void run() throws Throwable; }
+
+    private void part(String name, Part part) {
+        try {
+            part.run();
+            module.say(Log.INFO, TAG, "Configured " + name);
+        } catch (Throwable error) {
+            module.say(Log.ERROR, TAG, "Unsupported " + name + "; keeping original behaviour", error);
+        }
+    }
+
+    private volatile Context context;
+
+    void setContext(Context context) {
+        this.context = context;
+    }
+
+    private Context context() {
+        return context;
+    }
+
+    // -------------------------------------------------------------------- Grid
+
+    private void grid(DexKitBridge dex) throws Exception {
+        if (!settings.getBoolean("custom_grid", true)) return;
+        int columns = Math.max(4, Math.min(8, settings.getInt("columns", 6)));
+        int rowCount = Math.max(2, Math.min(6, settings.getInt("rows", 4)));
+        boolean aligned = settings.getBoolean("aligned", true);
+
+        MethodData grid = find(dex, "com.oculus.navigator.common.ui.page.grid.KondoGrid (", 26);
+        Field rows = null;
+        for (var used : grid.getUsingFields()) {
+            Field field = used.getField().getFieldInstance(loader);
+            if (Modifier.isStatic(field.getModifiers()) && List.class.isAssignableFrom(field.getType())) {
+                field.setAccessible(true);
+                if (Arrays.asList(4, 5, 4).equals(field.get(null))) rows = field;
+            }
+        }
+        if (rows == null) throw new IllegalStateException("Unrecognized grid dimensions");
+        Class<?> dimensions = rows.getDeclaringClass();
+        // Collections lay out from their own equal-length row counts, kept in the same class but
+        // read elsewhere. Left behind, a folder keeps the original columns inside the new width.
+        Field collectionRows = null;
+        for (Field field : dimensions.getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers()) || !List.class.isAssignableFrom(field.getType())
+                    || field.equals(rows)) continue;
+            if (collectionRows != null) throw new IllegalStateException("Ambiguous collection dimensions");
+            field.setAccessible(true);
+            collectionRows = field;
+        }
+        if (collectionRows == null) throw new IllegalStateException("Missing collection dimensions");
+        Field width = floatConstant(dimensions, 1358f);
+        Field padding = floatConstant(dimensions, 103f);
+        Field maximum = staticField(dimensions, int.class);
+        if (maximum.getInt(null) != 5) throw new IllegalStateException("Unrecognized grid column count");
+
+        // Preserve Navigator's own sizing formulas and assets, including drag/drop geometry.
+        int stockRows = ((List<?>) rows.get(null)).size();
+        float stockWidth = width.getFloat(null);
+        List<Integer> counts = new ArrayList<>();
+        List<Integer> even = new ArrayList<>();
+        for (int row = 0; row < rowCount; row++) {
+            counts.add(aligned || row % 2 == 1 ? columns : columns - 1);
+            even.add(columns);
+        }
+
+        // A tile is sized from the reference width alone, so a row only fits if the reference grows
+        // with the rows: a page is 202 tall per row plus 18 between, against the stock width.
+        float rowSpan = stockWidth * page(rowCount) / page(stockRows);
+        float columnSpan = columns * 160f + (columns - 1) * 88f + 80f;
+        float span = Math.max(columnSpan, rowSpan);
+
+        rows.set(null, listAs(rows.getType(), counts));
+        collectionRows.set(null, listAs(collectionRows.getType(), even));
+        maximum.setInt(null, columns);
+        width.setFloat(null, span);
+        // Navigator centres a row by padding it to the reference width.
+        padding.setFloat(null, (span - columns * 160f - (columns - 1) * 88f) / 2f);
+    }
+
+    private static float page(int rows) {
+        return 202f * rows + 18f * (rows - 1);
+    }
+
+    private void pageSpeed(DexKitBridge dex) throws Exception {
+        int speed = Math.max(1, Math.min(4, settings.getInt("page_speed", 2)));
+        if (speed == 1) return;
+        Class<?> joystick = find(dex, "com.oculus.navigator.common.ui.page.grid.handleJoystickScroll.<anonymous> (", 3)
+                .getMethodInstance(loader).getDeclaringClass();
+        Field duration = accessible(joystick.getDeclaredField("$animationDurationMs"));
+        Field debounce = accessible(joystick.getDeclaredField("$debounceDelayMs"));
+        Field continuous = accessible(joystick.getDeclaredField("$continuousScrollThresholdMs"));
+        for (Constructor<?> constructor : joystick.getDeclaredConstructors()) {
+            module.hook(constructor).intercept(chain -> {
+                Object result = chain.proceed();
+                Object animation = chain.getThisObject();
+                int original = duration.getInt(animation);
+                int faster = Math.max(1, original / speed);
+                long settling = Math.max(0, debounce.getLong(animation) - original);
+                duration.setInt(animation, faster);
+                // Do not shorten the threshold that distinguishes separate input gestures.
+                debounce.setLong(animation, Math.max(continuous.getLong(animation), faster + settling));
+                return result;
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------- Tabs
+
+    private Class<?> tabClass;
+    private Class<?> tabItemClass;
+    private Field tabVisible;
+
+    private void tabs(DexKitBridge dex) throws Exception {
+        tabItemClass = find(dex, "SideNavUiItem(item=", 0).getMethodInstance(loader).getDeclaringClass();
+        Constructor<?> itemConstructor = Arrays.stream(tabItemClass.getDeclaredConstructors())
+                .filter(c -> c.getParameterCount() == 5 && c.getParameterTypes()[0].isEnum())
+                .findFirst().orElseThrow();
+        tabClass = itemConstructor.getParameterTypes()[0];
+        Object probe = itemConstructor.newInstance(tabClass.getEnumConstants()[0], 0, false, false, false);
+        for (Field field : tabItemClass.getDeclaredFields()) {
+            if (field.getType() != boolean.class || Modifier.isStatic(field.getModifiers())) continue;
+            field.setAccessible(true);
+            field.setBoolean(probe, true);
+            if (probe.toString().contains(", isVisible=true,")) tabVisible = field;
+            field.setBoolean(probe, false);
+        }
+        if (tabVisible == null) throw new IllegalStateException("Missing tab visibility field");
+        module.hook(itemConstructor).intercept(chain -> {
+            Object[] args = chain.getArgs().toArray();
+            if (hidden((Enum<?>) args[0])) args[2] = false;
+            return chain.proceed(args);
+        });
+    }
+
+    private boolean hidden(Enum<?> tab) {
+        return settings.getBoolean(Hidden.tabKey(tab.name()), Hidden.tabHidden(tab.name()));
+    }
+
+    // ----------------------------------------------------------------- Sidebar
+
+    private void sidebar(DexKitBridge dex) throws Exception {
+        if (!settings.getBoolean("sidebar", true)) return;
+        if (tabClass == null) throw new IllegalStateException("Tabs unavailable");
+
+        Method section = method(dex, "com.oculus.navigator.library.ui.sidenav.SideNavSectionKondoImpl (", 18);
+        Method spatialSidebar = method(dex, "com.oculus.navigator.common.ui.components.sidenav.SpatialSideNavKondo (", 5);
+        MethodData containerData = find(dex, "com.oculus.navigator.common.ui.components.sidenav.SideNavKondoContainer (", 7);
+        Method sidebarContainer = containerData.getMethodInstance(loader);
+        Method sidebarContents = method(dex, "com.oculus.navigator.common.ui.components.sidenav.SideNavKondoContents (", 3);
+        Method spatialButton = method(dex, "com.oculus.navigator.common.ui.components.sidenav.SideNavKondoSpatializedButtonWithTooltip (", 9);
+        Method iconButton = method(dex, "com.oculus.ocui.compose.button.OCIconButton (", 12);
+        Method labelButton = method(dex, "com.oculus.ocui.compose.button.OCLabelButton (", 11);
+        Method sideButtons = method(dex, "com.oculus.navigator.common.ui.components.sidenav.SideNavKondo (", 18);
+        Method libraryContent = method(dex, "com.oculus.navigator.library.ui.grid.GridContentKondo.<anonymous> (", 2);
+        Method layout = method(dex, "com.oculus.navigator.common.ui.page.layout.KondoSidenavLayout (", 12);
+        Method popup = method(dex, "com.oculus.ocui.compose.kondo.TitledKondoContextMenu (", 17);
+        Method sidebarBody = method(dex, "com.oculus.navigator.library.ui.sidenav.SideNavSectionKondoImpl.<anonymous> (", 2);
+        Method provider = compositionLocalProvider(dex);
+        MethodData labelBodyData = find(dex, "com.oculus.ocui.compose.button.OCLabelButton.<anonymous> (", 3);
+        Method labelBody = labelBodyData.getMethodInstance(loader);
+
+        // Button config: (interaction, anchor, content, shouldRender, ?)
+        Class<?> configClass = spatialButton.getReturnType();
+        Constructor<?> configConstructor = Arrays.stream(configClass.getDeclaredConstructors())
+                .filter(c -> c.getParameterCount() == 5).findFirst().orElseThrow();
+        Class<?>[] configTypes = configConstructor.getParameterTypes();
+        Field interaction = QuestNavigatorMods.onlyField(configClass, configTypes[0]);
+        Field anchor = QuestNavigatorMods.onlyField(configClass, configTypes[1]);
+        Field content = QuestNavigatorMods.onlyField(configClass, configTypes[2]);
+        Object normalStyle = enumNamed(labelButton.getParameterTypes()[4], "Borderless");
+        Object selectedStyle = enumNamed(labelButton.getParameterTypes()[4], "Secondary");
+        Object above = enumNamed(popup.getParameterTypes()[7], "Top");
+
+        // Tab model: the section's state holds the tab list and the selected tab.
+        Field icon = tabClass.getField("icon");
+        Class<?> stateClass = section.getParameterTypes()[2];
+        Field tabs = QuestNavigatorMods.onlyField(stateClass, List.class);
+        Field selected = QuestNavigatorMods.onlyField(stateClass, tabClass);
+        Field tabField = QuestNavigatorMods.onlyField(tabItemClass, tabClass);
+        Method title = Arrays.stream(tabClass.getDeclaredMethods())
+                .filter(m -> m.getReturnType() == int.class && Arrays.equals(m.getParameterTypes(), new Class<?>[]{Context.class}))
+                .findFirst().orElseThrow();
+        Method navigate = Arrays.stream(section.getParameterTypes()[6].getMethods())
+                .filter(m -> Modifier.isAbstract(m.getModifiers())).findFirst().orElseThrow();
+
+        // Modifier.width(): the only (Modifier, float) -> Modifier that uses the number 10.
+        Class<?> modifier = layout.getParameterTypes()[1];
+        Method width = dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                .paramTypes(modifier, float.class).returnType(modifier).usingNumbers(10))).single().getMethodInstance(loader);
+        Object emptyModifier = Arrays.stream(modifier.getFields())
+                .filter(f -> Modifier.isStatic(f.getModifiers()) && modifier.isAssignableFrom(f.getType()))
+                .findFirst().orElseThrow().get(null);
+        Object buttonWidth = width.invoke(null, emptyModifier, LABELLED_WIDTH);
+        // Modifier.then(): the only (Modifier) -> Modifier the interface declares.
+        Method then = null;
+        for (Method m : modifier.getMethods()) {
+            if (m.getParameterCount() != 1 || m.getParameterTypes()[0] != modifier
+                    || m.getReturnType() != modifier) continue;
+            if (then != null) throw new IllegalStateException("Ambiguous modifier chaining");
+            then = m;
+        }
+        if (then == null) throw new IllegalStateException("Missing modifier chaining");
+        Method chainModifier = then;
+
+        // Modifier.offset(): the container already uses it to drop its rows clear of the top.
+        Method offset = null;
+        for (var invoked : containerData.getInvokes()) {
+            if (invoked.getName().startsWith("<")) continue;
+            Method m = invoked.getMethodInstance(loader);
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length != 3 || p[0] != modifier || p[1] != float.class || p[2] != float.class
+                    || m.getReturnType() != modifier) continue;
+            if (offset != null) throw new IllegalStateException("Ambiguous sidebar offset");
+            offset = m;
+        }
+        if (offset == null) throw new IllegalStateException("Missing sidebar offset");
+        Method rowOffset = offset;
+
+        // A CompositionLocal carrying the section's arguments survives independent child
+        // recomposition; a ThreadLocal does not.
+        Class<?> providedValue = provider.getParameterTypes()[1];
+        Class<?> localBase = providedValue.getDeclaredConstructors()[0].getParameterTypes()[0];
+        Constructor<?> localConstructor = localBase.getDeclaredConstructors()[0];
+        Object navigationLocal = null;
+        for (Field field : loader.loadClass("androidx.compose.ui.platform.AndroidCompositionLocals_androidKt").getFields()) {
+            if (!Modifier.isStatic(field.getModifiers())) continue;
+            Object local = field.get(null);
+            if (!localBase.isInstance(local) || Arrays.stream(local.getClass().getDeclaredFields())
+                    .anyMatch(f -> !Modifier.isStatic(f.getModifiers()))) continue;
+            Object defaultValue = Proxy.newProxyInstance(loader, new Class<?>[]{localConstructor.getParameterTypes()[0]},
+                    (proxy, m, args) -> null);
+            // R8 removes this fieldless subclass's constructor and calls its ancestor directly.
+            navigationLocal = module.getInvoker(localConstructor).newInstanceSpecial(local.getClass(), defaultValue);
+            break;
+        }
+        if (navigationLocal == null) throw new IllegalStateException("Missing Compose local factory");
+        Object local = navigationLocal;
+        Method provide = Arrays.stream(local.getClass().getMethods())
+                .filter(m -> m.getReturnType() == providedValue && Arrays.equals(m.getParameterTypes(), new Class<?>[]{Object.class}))
+                .findFirst().orElseThrow();
+        Method consume = Arrays.stream(section.getParameterTypes()[0].getMethods())
+                .filter(m -> m.getReturnType() == Object.class && m.getParameterCount() == 1 && m.getParameterTypes()[0].isInstance(local))
+                .findFirst().orElseThrow();
+        // Reads the section arguments from a composer, or null outside Library's sidebar.
+        Function inSidebar = args -> consume.invoke(args[0], local);
+
+        // Column arrangement / alignment used to left-justify labels.
+        Method spacing = null;
+        for (var invoked : labelBodyData.getInvokes()) {
+            if (invoked.getName().startsWith("<")) continue;
+            Method m = invoked.getMethodInstance(loader);
+            if (m.getParameterCount() == 2 && m.getParameterTypes()[1] == float.class
+                    && m.getParameterTypes()[0].isInterface() && !m.getReturnType().isInterface()) {
+                if (spacing != null) throw new IllegalStateException("Ambiguous label spacing");
+                spacing = m;
+            }
+        }
+        if (spacing == null) throw new IllegalStateException("Missing label spacing");
+        Object top = staticNamed(spacing.getDeclaringClass(), "Arrangement#Top");
+        Object center = staticNamed(spacing.getDeclaringClass(), "Arrangement#Center");
+        Object left = null;
+        for (var used : labelBodyData.getUsingFields()) {
+            Field field = used.getField().getFieldInstance(loader);
+            if (!Modifier.isStatic(field.getModifiers()) || field.getType() != spacing.getParameterTypes()[0]) continue;
+            for (Field alignment : field.getDeclaringClass().getFields()) {
+                if (Modifier.isStatic(alignment.getModifiers()) && alignment.getType() == field.getType()
+                        && String.valueOf(alignment.get(null)).contains("bias=-1.0")) left = alignment.get(null);
+            }
+        }
+        if (left == null) throw new IllegalStateException("Missing start alignment");
+        Object startAlignment = left;
+
+        boolean fromTop = settings.getBoolean("top_sidebar", true);
+
+        // wrapContentHeight(alignment, modifier, unbounded): measure the whole expanded sidebar.
+        // A bounded Column spends its height on the first rows and squeezes Search / Sort last.
+        Method wrapHeight = Arrays.stream(width.getDeclaringClass().getDeclaredMethods())
+                .filter(m -> Modifier.isStatic(m.getModifiers()) && m.getReturnType() == modifier
+                        && m.getParameterCount() == 3 && m.getParameterTypes()[0].isInterface()
+                        && m.getParameterTypes()[1] == modifier && m.getParameterTypes()[2] == boolean.class)
+                .reduce((a, b) -> { throw new IllegalStateException("Ambiguous wrap height"); })
+                .orElseThrow(() -> new IllegalStateException("Missing wrap height"));
+        Object verticalAlignment = null;
+        for (var used : labelBodyData.getUsingFields()) {
+            Class<?> owner = used.getField().getFieldInstance(loader).getDeclaringClass();
+            for (Field field : owner.getFields()) {
+                if (Modifier.isStatic(field.getModifiers()) && field.getType() == wrapHeight.getParameterTypes()[0]
+                        && String.valueOf(field.get(null)).contains(fromTop ? "bias=-1.0" : "bias=0.0")) {
+                    verticalAlignment = field.get(null);
+                }
+            }
+        }
+        if (verticalAlignment == null) throw new IllegalStateException("Missing sidebar vertical alignment");
+        Object sidebarAlignment = verticalAlignment;
+
+        // --- Hooks ---
+
+        // Remember the section arguments for the sidebar body, and provide them as a local.
+        module.hook(section).intercept(chain -> {
+            libraryMenuAnchors.add(chain.getArg(4));
+            return withThreadLocal(sideNavigation, chain.getArgs().toArray(), chain::proceed);
+        });
+        for (Constructor<?> constructor : sidebarBody.getDeclaringClass().getDeclaredConstructors()) {
+            module.hook(constructor).intercept(chain -> {
+                Object result = chain.proceed();
+                if (sideNavigation.get() != null) sidebarContent.put(chain.getThisObject(), sideNavigation.get());
+                return result;
+            });
+        }
+        var renderSidebar = module.getInvoker(sidebarBody).setType(io.github.libxposed.api.XposedInterface.Invoker.Type.ORIGIN);
+        module.hook(sidebarBody).intercept(chain -> {
+            Object[] navigation = sidebarContent.get(chain.getThisObject());
+            if (navigation == null) return chain.proceed();
+            Object body = chain.getThisObject();
+            Object callback = function(provider.getParameterTypes()[2], call -> renderSidebar.invoke(body, call));
+            return provider.invoke(null, chain.getArg(0), provide.invoke(local, (Object) navigation), callback, 0);
+        });
+
+        // Replace the spatial sidebar's rows with one labelled button per visible tab, then the
+        // stock Search / tab picker / Sort / Store rows with Sort last.
+        module.hook(spatialSidebar).intercept(chain -> {
+            Object[] navigation = (Object[]) inSidebar.invoke(new Object[]{chain.getArg(0)});
+            if (navigation == null) return chain.proceed();
+            Object state = navigation[2];
+            Object onNavigate = navigation[6];
+            Object composer = chain.getArg(0);
+            List<Object> buttons = new ArrayList<>();
+            for (Object item : (List<?>) tabs.get(state)) {
+                Enum<?> tab = (Enum<?>) tabField.get(item);
+                if (tab.name().equals("STORE") || hidden(tab)) continue;
+                String label = context().getString((int) title.invoke(tab, context()));
+                Object click = function(labelButton.getParameterTypes()[7], ignored -> navigate.invoke(onNavigate, tab));
+                Object buttonContent = function(spatialButton.getParameterTypes()[3], call -> {
+                    labelButton.invoke(null, call[1], call[2], buttonWidth, null,
+                            tab == selected.get(state) ? selectedStyle : normalStyle,
+                            icon.get(tab), label, click, 0, 16, true);
+                    return null;
+                });
+                buttons.add(spatialButton.invoke(null, composer, null, label, buttonContent,
+                        0, 8, tabVisible.getBoolean(item), false, false));
+            }
+            List<?> stock = new ArrayList<>((List<?>) chain.getArg(2));
+            // Native order is Search, tab picker, Sort, Store. Keep the conditional Sort row last.
+            if (stock.size() == 4) Collections.swap(stock, 2, 3);
+            for (Object button : stock) {
+                // Keep only controls that render; Sort's optional animation is unnecessary here.
+                if (!button.toString().startsWith("SideNavKondoButtonConfig(shouldRender=true,")) continue;
+                buttons.add(configConstructor.newInstance(interaction.get(button), anchor.get(button), content.get(button), true, false));
+            }
+            Object items = listAs(spatialSidebar.getParameterTypes()[2], buttons);
+            Object render = function(sidebarContainer.getParameterTypes()[2], call -> {
+                sidebarContents.invoke(null, call[0], items, 0);
+                return null;
+            });
+            // Keep the native controls on Library's input surface, not a separate raised hit plane.
+            // The drop rides on the modifier, not on a hook: the container recomposes on its own
+            // and would otherwise snap back to the top the moment it did.
+            Object sidebarModifier = fromTop
+                    ? rowOffset.invoke(null, chain.getArg(1), 0f, ROW_DROP) : chain.getArg(1);
+            sidebarModifier = wrapHeight.invoke(null, sidebarAlignment, sidebarModifier, true);
+            return sidebarContainer.invoke(null, composer, sidebarModifier, render, items, 0, 0, chain.getArg(4));
+        });
+
+        // Visible labels replace hover tooltips.
+        module.hook(spatialButton).intercept(chain -> {
+            if (inSidebar.invoke(new Object[]{chain.getArg(0)}) == null) return chain.proceed();
+            Object[] args = chain.getArgs().toArray();
+            args[7] = true;
+            args[5] = (int) args[5] & ~4;
+            return chain.proceed(args);
+        });
+        // Sort's menu opens above its button.
+        module.hook(popup).intercept(chain -> {
+            if (!libraryMenuAnchors.contains(chain.getArg(4))) return chain.proceed();
+            Object[] args = chain.getArgs().toArray();
+            args[7] = above;
+            return chain.proceed(args);
+        });
+        // Rows stack from the top so Sort coming and going does not move everything, then drop
+        // by a fixed amount, because the top of a taller row set is far above where the native
+        // one is centred. Turning this off leaves the sidebar's own centred arrangement.
+        if (fromTop) {
+            for (var invoked : containerData.getInvokes()) {
+                if (invoked.getName().startsWith("<")) continue;
+                Method m = invoked.getMethodInstance(loader);
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != 4 || p[1] != section.getParameterTypes()[0] || !p[0].isInstance(top) || p[3] != int.class) continue;
+                module.hook(m).intercept(chain -> {
+                    if (chain.getArg(0) != center || inSidebar.invoke(new Object[]{chain.getArg(1)}) == null) return chain.proceed();
+                    Object[] args = chain.getArgs().toArray();
+                    args[0] = top;
+                    return chain.proceed(args);
+                });
+            }
+        }
+        // Left-justify label buttons inside the sidebar.
+        for (Method m : List.of(labelButton, labelBody)) {
+            module.hook(m).intercept(chain -> inSidebar.invoke(new Object[]{chain.getArg(1)}) == null ? chain.proceed()
+                    : withThreadLocal(labelSidebarButton, true, chain::proceed));
+        }
+        module.hook(spacing).intercept(chain -> Boolean.TRUE.equals(labelSidebarButton.get())
+                ? chain.proceed(new Object[]{startAlignment, chain.getArg(1)}) : chain.proceed());
+        // Stock icon buttons (Search, Sort, Store) become labelled buttons of the same width.
+        module.hook(iconButton).intercept(chain -> {
+            if (inSidebar.invoke(new Object[]{chain.getArg(1)}) == null) return chain.proceed();
+            int defaults = (int) chain.getArg(10);
+            boolean enabled = (defaults & 128) != 0 || (boolean) chain.getArg(11);
+            // Keep Sort's popup anchor inside the shared button width.
+            Object original = (defaults & 8) != 0 ? emptyModifier : chain.getArg(2);
+            Object geometry = chainModifier.invoke(buttonWidth, original);
+            return labelButton.invoke(null, chain.getArg(0), chain.getArg(1), geometry,
+                    null, chain.getArg(4), chain.getArg(5), chain.getArg(6), chain.getArg(7), 0, 16, enabled);
+        });
+        module.hook(sideButtons).intercept(chain -> {
+            if (inSidebar.invoke(new Object[]{chain.getArg(0)}) == null) return chain.proceed();
+            Object[] args = chain.getArgs().toArray();
+            args[14] = false; // Expanded tabs replace the tab picker, not Search or Sort.
+            args[4] = null; // Use Store's original icon, with its text, instead of the image-only control.
+            if (settings.getBoolean("hide_store", true)) args[13] = false;
+            args[12] = (int) args[12] & ~(16 | 32 | 256);
+            return chain.proceed(args);
+        });
+
+        // Widen the sidebar column from 56 to 196 for Library's own layout. The sidebar lambda is
+        // remembered because a popup can restart this layout without recomposing Library's parent.
+        module.hook(libraryContent).intercept(chain -> withThreadLocal(libraryRendering, true, chain::proceed));
+        module.hook(layout).intercept(chain -> {
+            Object sidebar = chain.getArg(4);
+            if (Boolean.TRUE.equals(libraryRendering.get())) librarySidebars.add(sidebar);
+            if (!librarySidebars.contains(sidebar)) return chain.proceed();
+            return withThreadLocal(widenSidebar, true, chain::proceed);
+        });
+        module.hook(width).intercept(chain -> {
+            // The sidebar column is the layout's first width. A pass that starts with any other
+            // width is a layout that sizes its column some other way: leave that pass alone rather
+            // than widening whatever asks for 56 next, which is the page indicator, not the column.
+            if (!Boolean.TRUE.equals(widenSidebar.get())) return chain.proceed();
+            widenSidebar.set(false);
+            if ((float) chain.getArg(1) != COLLAPSED_WIDTH) return chain.proceed();
+            return chain.proceed(new Object[]{chain.getArg(0), LABELLED_WIDTH});
+        });
+    }
+
+    // -------------------------------------------------------------- Bottom bar
+
+    private void bottomBar(DexKitBridge dex) throws Exception {
+        Method bar = method(dex, "com.oculus.navigator.systembar.ui.KondoSystemBar (", 26);
+        module.hook(bar).intercept(chain -> {
+            List<?> original = (List<?>) chain.getArg(14);
+            List<Object> visible = new ArrayList<>();
+            for (Object item : original) {
+                String button = ((Enum<?>) item).name();
+                if (!settings.getBoolean(Hidden.buttonKey(button), Hidden.buttonHidden(button))) {
+                    visible.add(item);
+                }
+            }
+            if (visible.size() == original.size()) return chain.proceed();
+            Object[] args = chain.getArgs().toArray();
+            args[14] = listAs(bar.getParameterTypes()[14], visible);
+            args[16] = 0;
+            args[17] = 0;
+            return chain.proceed(args);
+        });
+    }
+
+    // ------------------------------------------------------------- Hiding apps
+
+    /** Library refuses these tile types a Hide, and every one of them is an installed app. */
+    private static final Set<String> APPS_IN_DISGUISE = Set.of("SYSTEM_APP", "SHORTCUT", "UNKNOWN_SOURCE");
+
+    /**
+     * Library hides apps already. It refuses on two counts: a blocklist holding {@code
+     * com.oculus.store}, and a tile type check that admits only ordinary packages and links, which
+     * leaves out every system app. The blocklist is emptied, and a tile of a type that is an app all
+     * the same is presented as an ordinary package for as long as Library is asking about it.
+     *
+     * <p>The type has to be swapped wherever Library asks about a tile and one of its actions, not
+     * only where it decides which actions there are: the label and the icon are chosen by switching
+     * on the tile's own type, and the branch a system app lands in has no answer for Hide — which is
+     * a menu entry with no text on it.
+     */
+    private void unlockHiding(DexKitBridge dex) throws Exception {
+        if (!settings.getBoolean("hide_any_app", true)) return;
+        Class<?> provider = dex.findClass(FindClass.create().matcher(ClassMatcher.create()
+                .usingStrings("com.oculus.store", "HIDE", "UNHIDE", "DISABLE_HIDE_CONFIRMATION")))
+                .single().getInstance(loader);
+        Class<?> actionClass = null;
+        for (Field field : provider.getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers())) continue;
+            field.setAccessible(true);
+            if (Set.class.isAssignableFrom(field.getType())) {
+                if (((Set<?>) field.get(null)).contains("com.oculus.store")) field.set(null, Set.of());
+            } else {
+                actionClass = field.getType();
+            }
+        }
+        if (actionClass == null) throw new IllegalStateException("Missing the tile action type");
+
+        Method actions = Arrays.stream(provider.getDeclaredMethods())
+                .filter(m -> !m.isSynthetic() && m.getParameterCount() == 1
+                        && Set.class.isAssignableFrom(m.getReturnType()))
+                .findFirst().orElseThrow(() -> new IllegalStateException("No tile action lookup"));
+        Class<?> itemClass = actions.getParameterTypes()[0];
+        Field found = null;
+        for (Field field : itemClass.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers()) || !field.getType().isEnum()) continue;
+            if (found != null) throw new IllegalStateException("Ambiguous tile type");
+            field.setAccessible(true);
+            found = field;
+        }
+        if (found == null) throw new IllegalStateException("Missing tile type");
+        Field type = found;
+        Object asPackage = enumNamed(type.getType(), "PACKAGE_INFO");
+
+        module.hook(actions).intercept(chain ->
+                asOrdinaryApp(chain.getArg(0), type, asPackage, chain::proceed));
+        for (MethodData asked : dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                .paramTypes(actionClass, itemClass)))) {
+            module.hook(asked.getMethodInstance(loader)).intercept(chain ->
+                    asOrdinaryApp(chain.getArg(1), type, asPackage, chain::proceed));
+        }
+    }
+
+    private static Object asOrdinaryApp(Object item, Field type, Object asPackage, Body body) throws Throwable {
+        Object was = type.get(item);
+        if (!(was instanceof Enum<?> named) || !APPS_IN_DISGUISE.contains(named.name())) return body.run();
+        type.set(item, asPackage);
+        try {
+            return body.run();
+        } finally {
+            type.set(item, was);
+        }
+    }
+
+    // ----------------------------------------------------------------- Helpers
+
+    private interface Function { Object invoke(Object[] args) throws Throwable; }
+    private interface Body { Object run() throws Throwable; }
+
+    private static <T> Object withThreadLocal(ThreadLocal<T> slot, T value, Body body) throws Throwable {
+        T previous = slot.get();
+        slot.set(value);
+        try {
+            return body.run();
+        } finally {
+            if (previous == null) slot.remove(); else slot.set(previous);
+        }
+    }
+
+    /**
+     * Compose's own marker carries a source line that moves with every Compose release, so only the
+     * prefix is matched. Two overloads share it; the one taking a single provided value is wanted,
+     * the other takes an array.
+     */
+    private Method compositionLocalProvider(DexKitBridge dex) throws NoSuchMethodException {
+        for (MethodData candidate : dex.findMethod(FindMethod.create().matcher(MethodMatcher.create().paramCount(4)
+                .usingStrings(Collections.singletonList("androidx.compose.runtime.CompositionLocalProvider (CompositionLocal.kt:"),
+                        StringMatchType.StartsWith, false)))) {
+            Method method = candidate.getMethodInstance(loader);
+            if (Arrays.stream(method.getParameterTypes()).noneMatch(Class::isArray)) return method;
+        }
+        throw new IllegalStateException("Missing CompositionLocalProvider");
+    }
+
+    private MethodData find(DexKitBridge dex, String marker, int parameters) {
+        return dex.findMethod(FindMethod.create().matcher(MethodMatcher.create().paramCount(parameters)
+                .usingStrings(Collections.singletonList(marker), StringMatchType.StartsWith, false))).single();
+    }
+
+    private Method method(DexKitBridge dex, String marker, int parameters) throws NoSuchMethodException {
+        return find(dex, marker, parameters).getMethodInstance(loader);
+    }
+
+    private static Field accessible(Field field) {
+        field.setAccessible(true);
+        return field;
+    }
+
+    private static Object enumNamed(Class<?> type, String name) {
+        return Arrays.stream(type.getEnumConstants()).filter(v -> ((Enum<?>) v).name().equals(name)).findFirst().orElseThrow();
+    }
+
+    private static Field staticField(Class<?> owner, Class<?> type) {
+        Field found = null;
+        for (Field field : owner.getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers()) || field.getType() != type) continue;
+            if (found != null) throw new IllegalStateException("Ambiguous static " + type);
+            field.setAccessible(true);
+            found = field;
+        }
+        if (found == null) throw new IllegalStateException("Missing static " + type);
+        return found;
+    }
+
+    private static Object staticNamed(Class<?> owner, String toString) throws IllegalAccessException {
+        for (Field field : owner.getFields()) {
+            if (Modifier.isStatic(field.getModifiers()) && toString.equals(String.valueOf(field.get(null)))) return field.get(null);
+        }
+        throw new IllegalStateException("Missing " + toString);
+    }
+
+    private static Field floatConstant(Class<?> owner, float value) throws IllegalAccessException {
+        Field result = null;
+        for (Field field : owner.getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers()) || field.getType() != float.class) continue;
+            field.setAccessible(true);
+            if (field.getFloat(null) != value) continue;
+            if (result != null) throw new IllegalStateException("Ambiguous grid constant " + value);
+            result = field;
+        }
+        if (result == null) throw new IllegalStateException("Grid constant " + value + " changed");
+        return result;
+    }
+
+    private Object listAs(Class<?> type, List<?> values) {
+        List<?> list = Collections.unmodifiableList(values);
+        return Proxy.newProxyInstance(loader, new Class<?>[]{type}, (proxy, m, args) -> m.invoke(list, args));
+    }
+
+    private Object function(Class<?> type, Function body) {
+        return Proxy.newProxyInstance(loader, new Class<?>[]{type}, (proxy, m, args) -> {
+            if (m.getDeclaringClass() == Object.class) {
+                return switch (m.getName()) {
+                    case "equals" -> proxy == args[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    default -> "QuestNavigatorMods callback";
+                };
+            }
+            return body.invoke(args);
+        });
+    }
+}
