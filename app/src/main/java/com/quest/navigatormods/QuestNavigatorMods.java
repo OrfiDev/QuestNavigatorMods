@@ -4,8 +4,6 @@ import android.app.Application;
 import android.app.Instrumentation;
 import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -26,8 +24,8 @@ import io.github.libxposed.api.XposedModule;
 
 /**
  * Entry point. Runs in two processes: Library (grid, sidebar, sideloaded apps) and the app manager
- * (account token for store lookups, "Restore App" dialog). Everything is fail-open: a broken hook
- * logs and leaves the original behaviour.
+ * ("Restore App" dialog). Everything is fail-open: a broken hook logs and leaves the original
+ * behaviour.
  */
 public final class QuestNavigatorMods extends XposedModule {
     static final String TAG = "QuestNavigatorMods";
@@ -35,19 +33,12 @@ public final class QuestNavigatorMods extends XposedModule {
     static final String OCMS = "com.oculus.ocms";
     private static final String AIDL = "com.meta.libraries.appmanager.aidl.";
     private static final String LAUNCH_RECEIVER = "com.oculus.ocms.library.receiver.ThirdPartyPackageStartedReceiver";
-    private static final String OCMS_AUTH_PREFS = "ocms.auth.prefs";
-    private static final String OCMS_TOKEN_KEY = "ocms.auth.access_token";
-    private static final String ACTION_TOKEN = "com.quest.navigatormods.META_TOKEN";
-    private static final String ACTION_TOKEN_REQUEST = "com.quest.navigatormods.META_TOKEN_REQUEST";
-    // Held by Library and other system apps; a sideloaded app cannot be granted it.
-    private static final String APP_MANAGER_ACCESS = "com.oculus.ocms.am.service.permission.ACCESS";
 
     private SharedPreferences settings;
     private NavigatorLayout layout;
     private Sideloaded sideloaded;
     // SharedPreferences keeps listeners weakly; these fields keep them alive.
     private SharedPreferences.OnSharedPreferenceChangeListener settingsListener;
-    private SharedPreferences.OnSharedPreferenceChangeListener authListener;
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -69,7 +60,6 @@ public final class QuestNavigatorMods extends XposedModule {
             return;
         }
         if (OCMS.equals(param.getPackageName())) {
-            installTokenProvider();
             suppressRestoreDialog(param.getClassLoader());
         } else if (LIBRARY.equals(param.getPackageName())) {
             installLibrary(param.getClassLoader());
@@ -108,7 +98,7 @@ public final class QuestNavigatorMods extends XposedModule {
                 layout.setContext(app);
                 sideloaded = new Sideloaded(this, app, settings, fields,
                         info -> packageChanged.invoke(listener, info));
-                startTokenClient(app);
+                watchNetwork(app);
                 return chain.proceed();
             });
 
@@ -186,33 +176,18 @@ public final class QuestNavigatorMods extends XposedModule {
         }
     }
 
-    // ------------------------------------------------------------ Token client
+    // --------------------------------------------------------------- Network
 
-    private void startTokenClient(Context app) {
-        BroadcastReceiver receiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context unused, Intent intent) {
-                String token = intent.getStringExtra("token");
-                if (token == null) return;
-                sideloaded.store.setToken(token);
-                sideloaded.retryLookups();
-            }
-        };
-        // Only an app allowed to install packages, as the app manager is, can offer a token.
-        app.registerReceiver(receiver, new IntentFilter(ACTION_TOKEN),
-                android.Manifest.permission.INSTALL_PACKAGES, null, Context.RECEIVER_EXPORTED);
-        app.sendBroadcast(new Intent(ACTION_TOKEN_REQUEST).setPackage(OCMS));
-
+    /** A lookup that found no network is asked for again as soon as one arrives. */
+    private void watchNetwork(Context app) {
         try {
             app.getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(
                     new ConnectivityManager.NetworkCallback() {
                         @Override
                         public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return;
-                            if (!sideloaded.store.hasToken()) {
-                                app.sendBroadcast(new Intent(ACTION_TOKEN_REQUEST).setPackage(OCMS));
+                            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                                sideloaded.retryLookups();
                             }
-                            sideloaded.retryLookups();
                         }
                     });
         } catch (RuntimeException error) {
@@ -221,41 +196,6 @@ public final class QuestNavigatorMods extends XposedModule {
     }
 
     // --------------------------------------------------------------- App manager
-
-    private void installTokenProvider() {
-        try {
-            hook(Instrumentation.class.getMethod("callApplicationOnCreate", Application.class)).intercept(chain -> {
-                provideToken((Context) chain.getArg(0));
-                return chain.proceed();
-            });
-        } catch (NoSuchMethodException error) {
-            say(Log.ERROR, TAG, "Could not install token provider", error);
-        }
-    }
-
-    private void provideToken(Context ocms) {
-        SharedPreferences auth = ocms.getSharedPreferences(OCMS_AUTH_PREFS, Context.MODE_PRIVATE);
-        Runnable send = () -> {
-            String token = auth.getString(OCMS_TOKEN_KEY, null);
-            if (token != null) {
-                ocms.sendBroadcast(new Intent(ACTION_TOKEN).setPackage(LIBRARY).putExtra("token", token));
-            }
-        };
-        // Only an app allowed to reach the app manager service, as Library is, can ask for a token.
-        ocms.registerReceiver(new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context unused, Intent intent) {
-                send.run();
-            }
-        }, new IntentFilter(ACTION_TOKEN_REQUEST), APP_MANAGER_ACCESS, null, Context.RECEIVER_EXPORTED);
-        // Push a rotated token so Library never keeps using an expired one, and offer it on start in
-        // case Library came up first after a reboot and its request was lost.
-        authListener = (prefs, key) -> {
-            if (OCMS_TOKEN_KEY.equals(key)) send.run();
-        };
-        auth.registerOnSharedPreferenceChangeListener(authListener);
-        send.run();
-    }
 
     /**
      * The app manager warns on every launch of a store app whose installed binary is not the
@@ -326,7 +266,8 @@ public final class QuestNavigatorMods extends XposedModule {
         }
     }
 
-    /** The framework log, which the manager already mirrors into logcat under the module's tag. */
+    /** The framework log, which the manager mirrors into logcat under the module's tag.
+     *  The ring buffer churns in seconds, so read a start live: build.ps1 -Log. */
     void say(int level, String tag, String message, Throwable error) {
         log(level, tag, message, error);
     }

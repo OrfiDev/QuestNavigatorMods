@@ -66,10 +66,10 @@ final class Sideloaded {
     private final QuestNavigatorMods.PackageInfoFields fields;
     private final Redraw redraw;
     private final File art;
-    final MetaStore store;
+    final Catalogue store;
     private final Map<String, ResolveInfo> launchers = new ConcurrentHashMap<>();
     private final Map<String, App> apps = new ConcurrentHashMap<>();
-    // Library's decoded records for promoted apps, redrawn in place when artwork arrives.
+    // Latest records for promoted apps. Never mutate a record already handed to Library.
     private final Map<String, Object> shown = new ConcurrentHashMap<>();
     private final Set<String> dirty = new LinkedHashSet<>();
     private final Set<String> rendering = ConcurrentHashMap.newKeySet();
@@ -95,7 +95,7 @@ final class Sideloaded {
         this.labels = context.getSharedPreferences("qnm-labels", Context.MODE_PRIVATE);
         this.rememberedFile = new File(context.getFilesDir(), "remembered-apps.bin");
         loadRemembered();
-        this.store = new MetaStore(module, art, context.getSharedPreferences("qnm-store", Context.MODE_PRIVATE),
+        this.store = new Catalogue(module, art, context.getSharedPreferences("qnm-store", Context.MODE_PRIVATE),
                 this::invalidate, () -> Worker.online(context));
 
         PackageManager pm = context.getPackageManager();
@@ -134,7 +134,6 @@ final class Sideloaded {
         var stale = new HashSet<String>();
         stale.addAll(remembered.keySet());
         stale.addAll(labels.getAll().keySet());
-        stale.addAll(store.knownPackages());
         stale.removeAll(launchers.keySet());
         for (String name : stale) forget(name);
         File[] files = art.listFiles();
@@ -150,6 +149,8 @@ final class Sideloaded {
         var current = new HashSet<String>();
         for (String name : owners) current.add(iconFile(name, updateTime(name)).getName());
         for (File file : files) {
+            // Store metadata survives uninstall/reinstall as well as APK updates.
+            if (file.getName().contains("-store.")) continue;
             String owner = owner(file.getName());
             boolean installed = owner != null && launchers.containsKey(owner);
             // A rendered icon carries the version it was made from, so an update leaves the
@@ -343,10 +344,18 @@ final class Sideloaded {
             if (value != null && !value.isBlank() && present(value)) artwork.put(key, value);
         });
 
-        if (highResIcons && app.icon() != null) artwork.put("1", app.icon()); // ICON
+        if (highResIcons) {
+            String androidIcon = app.icon();
+            ResolveInfo launcher = launchers.get(name);
+            if (androidIcon == null && launcher != null && hasIcon(launcher)) {
+                // Usable on the first frame, before the worker finishes the high-resolution render.
+                androidIcon = "android.resource://" + name + "/" + launcher.activityInfo.getIconResource();
+            }
+            if (androidIcon != null) artwork.put("1", androidIcon); // ICON
+        }
 
         String title = app.label();
-        MetaStore.Artwork found = storeMetadata ? store.available(name) : null;
+        Catalogue.Artwork found = storeMetadata ? store.available(name) : null;
         if (found != null) {
             if (found.name() != null) title = found.name();
             // Library draws COVER_SQUARE, then ICON, then whatever is left in the slot.
@@ -354,10 +363,6 @@ final class Sideloaded {
             String second = storeCovers ? found.icon() : found.cover();
             if (first != null) artwork.put("3", first); // COVER_SQUARE
             if (second != null) artwork.put("1", second); // ICON
-            if (found.isLayered()) {
-                artwork.put("5", found.background()); // ICON_BACKGROUND
-                artwork.put("6", found.foreground()); // ICON_FOREGROUND
-            }
         }
         if (title != null) fields.displayName.set(info, title);
         fields.images.set(extra, artwork);
@@ -374,7 +379,7 @@ final class Sideloaded {
         return path != null && new File(path).exists();
     }
 
-    /** Asks the store again for every promoted app whose lookup has not finished. */
+    /** Asks the catalogue again for every promoted app whose lookup has not finished. */
     void retryLookups() {
         for (String name : shown.keySet()) store.available(name);
     }
@@ -382,7 +387,7 @@ final class Sideloaded {
     private void invalidate(String name) {
         synchronized (dirty) {
             dirty.add(name);
-            if (flush == null || flush.isDone()) flush = redraws.schedule(this::flushDirty, 400, TimeUnit.MILLISECONDS);
+            if (flush == null) flush = redraws.schedule(this::flushDirty, 400, TimeUnit.MILLISECONDS);
         }
     }
 
@@ -391,17 +396,36 @@ final class Sideloaded {
         synchronized (dirty) {
             names = dirty.toArray(new String[0]);
             dirty.clear();
+            // Updates arriving during this batch must schedule another one, including the last
+            // icon of a boot. A running future is not done yet and otherwise strands those updates.
+            flush = null;
         }
         for (String name : names) {
             Object info = shown.get(name);
             App app = apps.get(name);
             if (info == null || app == null) continue;
             try {
-                describe(info, name, app);
-                redraw.redraw(info);
+                Object updated = copy(info);
+                describe(updated, name, app);
+                redraw.redraw(updated);
+                shown.replace(name, info, updated);
             } catch (Exception error) {
                 module.say(Log.WARN, QuestNavigatorMods.TAG, "Could not redraw " + name, error);
             }
+        }
+    }
+
+    private static Object copy(Object info) throws ReflectiveOperationException {
+        // Library compares incoming records with its stored record before notifying the grid.
+        // Parcel round-tripping also copies extras, so changing images cannot alter the old value.
+        Parcelable.Creator<?> creator = (Parcelable.Creator<?>) info.getClass().getField("CREATOR").get(null);
+        Parcel parcel = Parcel.obtain();
+        try {
+            ((Parcelable) info).writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            return creator.createFromParcel(parcel);
+        } finally {
+            parcel.recycle();
         }
     }
 
@@ -470,7 +494,7 @@ final class Sideloaded {
 
     // --------------------------------------------------------------- Forgetting
 
-    /** A package was installed, updated or removed: drop everything cached for it. */
+    /** Refresh installed-app state while retaining downloaded store names and artwork. */
     private void forget(String name) {
         ResolveInfo launcher = null;
         for (String category : LAUNCHER_CATEGORIES) {
@@ -490,8 +514,7 @@ final class Sideloaded {
         shown.remove(name);
         remembered.remove(name);
         labels.edit().remove(name).apply();
-        store.forget(name);
-        File[] files = art.listFiles((dir, file) -> file.startsWith(name + "-"));
+        File[] files = art.listFiles((dir, file) -> file.startsWith(name + "-launcher-"));
         if (files != null) for (File file : files) file.delete();
     }
 

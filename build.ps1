@@ -1,7 +1,8 @@
 param(
     [string]$JavaHome = $env:JAVA_HOME,
     [string]$AndroidSdk = $env:ANDROID_HOME,
-    [switch]$RestartLauncher
+    [switch]$RestartLauncher,
+    [switch]$Log
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +54,7 @@ try {
         return
     }
 
-    if (!$RestartLauncher) {
+    if (!$RestartLauncher -and !$Log) {
         Write-Host 'Installed. Use Kill launcher in settings, or -RestartLauncher, to load the new code.'
         return
     }
@@ -61,9 +62,20 @@ try {
     try {
         & $adb -s $devices[0] shell am force-stop com.oculus.panelapp.library
         if ($LASTEXITCODE -ne 0) { throw 'ADB force-stop failed.' }
-        Write-Host 'Installed and stopped Quest Library. Reopen it to load the updated module.'
+        if (!$Log) {
+            Write-Host 'Installed and stopped Quest Library. Reopen it to load the updated module.'
+            return
+        }
+        # Library has no launcher shortcut, but its activity starts by name, so the whole
+        # build-restart-read loop runs without touching the headset.
+        & $adb -s $devices[0] logcat -c
+        & $adb -s $devices[0] shell am start -n com.oculus.panelapp.library/com.oculus.navigator.library.app.NavigatorLibraryActivity > $null
+        if ($LASTEXITCODE -ne 0) { throw 'ADB could not start Quest Library.' }
+        Write-Host 'Started Quest Library. Module log follows; Ctrl+C to stop.'
+        # The 256 KiB ring buffer churns in seconds, so the filter has to run live, not after.
+        & $adb -s $devices[0] logcat -s 'QuestNavigatorMods:V'
     } catch {
-        Write-Warning "Installed, but could not stop Quest Library: $_"
+        Write-Warning "Installed, but could not restart Quest Library: $_"
     }
 } finally {
     Pop-Location

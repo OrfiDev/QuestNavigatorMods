@@ -9,12 +9,11 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 
 /** Small shared helpers: daemon workers, network state, atomic file writes and HTTP. */
@@ -27,6 +26,14 @@ final class Worker {
 
     static ScheduledExecutorService single(String name) {
         return Executors.newSingleThreadScheduledExecutor(work -> {
+            Thread thread = new Thread(work, name);
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    static ExecutorService pool(String name, int threads) {
+        return Executors.newFixedThreadPool(threads, work -> {
             Thread thread = new Thread(work, name);
             thread.setDaemon(true);
             return thread;
@@ -58,23 +65,15 @@ final class Worker {
         }
     }
 
-    /** GET, or POST when a form body is given. Returns the body, or null on 404. */
-    static byte[] http(String url, String formBody) throws IOException {
+    /** GET. Returns the body, or null on 404. */
+    static byte[] http(String url) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         try {
             connection.setInstanceFollowRedirects(true);
             connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
             connection.setReadTimeout(READ_TIMEOUT_MS);
-            if (formBody != null) {
-                connection.setDoOutput(true);
-                connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-                try (OutputStream out = connection.getOutputStream()) {
-                    out.write(formBody.getBytes(StandardCharsets.UTF_8));
-                }
-            }
             int status = connection.getResponseCode();
             if (status == 404) return null;
-            if (status == 429) throw new RateLimited();
             if (status / 100 != 2) throw new IOException("HTTP " + status + " from " + url);
             try (InputStream in = connection.getInputStream()) {
                 var content = new ByteArrayOutputStream();
@@ -88,9 +87,5 @@ final class Worker {
         } finally {
             connection.disconnect();
         }
-    }
-
-    static final class RateLimited extends IOException {
-        RateLimited() { super("Rate limited"); }
     }
 }

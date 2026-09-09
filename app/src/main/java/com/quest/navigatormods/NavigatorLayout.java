@@ -2,6 +2,8 @@ package com.quest.navigatormods;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Parcel;
+import android.os.Parcelable;
 import android.util.Log;
 
 import org.luckypray.dexkit.DexKitBridge;
@@ -20,6 +22,7 @@ import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -68,6 +71,7 @@ final class NavigatorLayout {
                 part("sidebar", () -> sidebar(dex));
                 part("bottom bar", () -> bottomBar(dex));
                 part("hiding any app", () -> unlockHiding(dex));
+                part("pinning apps", () -> pinning(dex));
             }
         } catch (Throwable error) {
             module.say(Log.ERROR, TAG, "Layout hooks unavailable", error);
@@ -595,7 +599,10 @@ final class NavigatorLayout {
                 asOrdinaryApp(chain.getArg(0), type, asPackage, chain::proceed));
         for (MethodData asked : dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
                 .paramTypes(actionClass, itemClass)))) {
-            module.hook(asked.getMethodInstance(loader)).intercept(chain ->
+            if (asked.getName().startsWith("<")) continue;
+            Method lookup = asked.getMethodInstance(loader);
+            if (Modifier.isAbstract(lookup.getModifiers())) continue;
+            module.hook(lookup).intercept(chain ->
                     asOrdinaryApp(chain.getArg(1), type, asPackage, chain::proceed));
         }
     }
@@ -611,7 +618,268 @@ final class NavigatorLayout {
         }
     }
 
+    // -------------------------------------------------------------- Pin to top
+
+    private SharedPreferences pins() {
+        return context().getSharedPreferences("navigator_mods_pins", Context.MODE_PRIVATE);
+    }
+
+    private void pinning(DexKitBridge dex) throws Exception {
+        Class<?> navigationItem = find(dex, "NavigationItem(itemId=", 0).getMethodInstance(loader).getDeclaringClass();
+        Class<?> libraryItem = find(dex, "LibraryNavItem(navigationItem=", 0).getMethodInstance(loader).getDeclaringClass();
+        Field navigation = QuestNavigatorMods.onlyField(libraryItem, navigationItem);
+        Class<?> appItem = find(dex, "AppItem(libraryNavItem=", 0).getMethodInstance(loader).getDeclaringClass();
+        Method itemKey = Arrays.stream(appItem.getDeclaredMethods())
+                .filter(m -> m.getReturnType() == String.class && m.getParameterCount() == 0
+                        && !m.getName().equals("toString"))
+                .findFirst().orElseThrow();
+        Field id = null;
+        for (var used : dex.getMethodData(itemKey).getUsingFields()) {
+            Field field = used.getField().getFieldInstance(loader);
+            if (field.getDeclaringClass() == navigationItem && field.getType() == String.class) {
+                if (id != null) throw new IllegalStateException("Ambiguous navigation item ID");
+                id = accessible(field);
+            }
+        }
+        if (id == null) throw new IllegalStateException("Missing navigation item ID");
+        Field itemId = id;
+        Class<?> content = find(dex, "NavItemsContent(items=", 0).getMethodInstance(loader).getDeclaringClass();
+        Field items = Arrays.stream(content.getDeclaredFields())
+                .filter(f -> !Modifier.isStatic(f.getModifiers()) && List.class.isAssignableFrom(f.getType()))
+                .map(NavigatorLayout::accessible).findFirst().orElseThrow();
+        Constructor<?> contentConstructor = content.getDeclaredConstructor(items.getType());
+
+        // A native snapshot state invalidates the grid when a pin changes, without restarting Library.
+        Class<?> mutableState = loader.loadClass("androidx.compose.runtime.MutableState");
+        Parcelable.Creator<?> creator = (Parcelable.Creator<?>) loader
+                .loadClass("androidx.compose.runtime.ParcelableSnapshotMutableState").getField("CREATOR").get(null);
+        Object revision;
+        Parcel parcel = Parcel.obtain();
+        try {
+            parcel.writeValue(0);
+            parcel.writeInt(1); // Structural equality policy in the native Parcelable contract.
+            parcel.setDataPosition(0);
+            revision = creator.createFromParcel(parcel);
+        } finally {
+            parcel.recycle();
+        }
+        Method read = mutableState.getMethod("getValue");
+        Method write = Arrays.stream(mutableState.getMethods())
+                .filter(m -> !Modifier.isStatic(m.getModifiers()) && m.getReturnType() == void.class
+                        && Arrays.equals(m.getParameterTypes(), new Class<?>[]{Object.class}))
+                .findFirst().orElseThrow();
+
+        MethodData pinData = dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                .paramCount(5).usingStrings("PIN", "UNPIN"))).single();
+        Method pin = pinData.getMethodInstance(loader);
+        Method factory = null;
+        Method wrapper = null;
+        for (var invoked : pinData.getInvokes()) {
+            if (invoked.getName().startsWith("<")) continue;
+            Method m = invoked.getMethodInstance(loader);
+            Class<?>[] p = m.getParameterTypes();
+            if (!Modifier.isStatic(m.getModifiers())) continue;
+            if (p.length == 3 && p[0].isEnum() && p[1] == String.class && p[2].isInterface()) factory = m;
+            if (p.length == 1 && p[0].isInterface() && m.getReturnType() == pin.getReturnType()) wrapper = m;
+        }
+        if (factory == null || wrapper == null) throw new IllegalStateException("Missing pin menu factories");
+        Method menuItem = factory;
+        Method menuWrapper = wrapper;
+        Object pinIcon = enumNamed(factory.getParameterTypes()[0], "PIN");
+        Object unpinIcon = enumNamed(factory.getParameterTypes()[0], "UNPIN");
+        Method gate = dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                .paramCount(0).returnType(boolean.class).usingStrings("oc_globalsearch:is_pin_to_library_enabled")))
+                .single().getMethodInstance(loader);
+        Method appendPin = Arrays.stream(pin.getDeclaringClass().getDeclaredMethods())
+                .filter(m -> m.getReturnType() == void.class && Arrays.asList(m.getParameterTypes()).contains(List.class))
+                .findFirst().orElseThrow();
+        List<Constructor<?>> menus = new ArrayList<>();
+        for (var caller : dex.getMethodData(appendPin).getCallers()) {
+            if (caller.getName().equals("<init>")) menus.add(caller.getConstructorInstance(loader));
+        }
+        if (menus.isEmpty()) throw new IllegalStateException("Missing app menu builders");
+
+        // Reorder full content before paging and drag/drop derive their positions. Keep the input
+        // untouched so unpinning restores the selected native sort, including manual ordering.
+        Map<Object, Object> unsortedContent = Collections.synchronizedMap(new WeakHashMap<>());
+        for (String marker : List.of("ReorderableNavItemGridKondo", "NavItemGridKondo")) {
+            Method grid = dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                    .usingStrings(Collections.singletonList("com.oculus.navigator.library.ui.common.grid." + marker + " ("),
+                            StringMatchType.StartsWith, false))).single().getMethodInstance(loader);
+            Class<?>[] types = grid.getParameterTypes();
+            int contentIndex = -1;
+            List<Integer> changedFlags = new ArrayList<>();
+            for (int i = 0; i < types.length; i++) {
+                if (types[i].isInterface() && types[i].isAssignableFrom(content)) contentIndex = i;
+                if (types[i] == int.class) changedFlags.add(i);
+            }
+            if (contentIndex < 0 || changedFlags.size() < 2) throw new IllegalStateException("Missing grid content arguments");
+            int contentArgument = contentIndex;
+            changedFlags.remove(changedFlags.size() - 1); // Keep the default-argument mask.
+            module.hook(grid).intercept(chain -> {
+                read.invoke(revision);
+                Object[] args = chain.getArgs().toArray();
+                // Cleared on every call, including the loading grid that carries no items. The
+                // flags decide how many parameters Compose compares itself, and each comparison
+                // spends a slot of the group, so clearing them for some calls and not others
+                // shifts every remembered value after it and strands the grid on its last frame.
+                for (int index : changedFlags) args[index] = 0;
+                Object original = chain.getArg(contentArgument);
+                if (content.isInstance(original) && context() != null) {
+                    // A Compose restart can pass our previous result back as this method's argument.
+                    original = unsortedContent.getOrDefault(original, original);
+                    Set<String> pinned = pins().getStringSet("items", Set.of());
+                    List<?> source = (List<?>) items.get(original);
+                    List<Object> first = new ArrayList<>();
+                    List<Object> rest = new ArrayList<>();
+                    for (Object item : source) {
+                        (pinned.contains(itemId.get(navigation.get(item))) ? first : rest).add(item);
+                    }
+                    first.addAll(rest);
+                    args[contentArgument] = original;
+                    if (!first.equals(source)) {
+                        Object reordered = contentConstructor.newInstance(listAs(items.getType(), first));
+                        unsortedContent.put(reordered, original);
+                        args[contentArgument] = reordered;
+                    }
+                }
+                return chain.proceed(args);
+            });
+        }
+        // The Navigator tile menu, which is not the one Meta's own PIN entry belongs to: that
+        // one is Global Search's, and its gate is off whenever library customization is on. This
+        // menu asks a function for the item's actions and reports a click through another, and
+        // both arrive as arguments, so the entry and its click are added by wrapping them.
+        Method menu = method(dex, "com.oculus.navigator.library.ui.common.grid.tile.contextmenu."
+                + "NavLibraryTileContextMenu (", 8);
+        Class<?>[] types = menu.getParameterTypes();
+        int itemArgument = -1, actionsArgument = -1, clickArgument = -1;
+        for (int i = 0; i < types.length; i++) {
+            if (types[i] == libraryItem) itemArgument = i;
+            if (!types[i].isInterface()) continue;
+            Method single = single(types[i]);
+            if (single == null) continue;
+            if (single.getParameterCount() == 1) actionsArgument = i;
+            if (single.getParameterCount() == 5) clickArgument = i;
+        }
+        if (itemArgument < 0 || actionsArgument < 0 || clickArgument < 0) {
+            throw new IllegalStateException("Missing tile menu arguments");
+        }
+        Class<?> actionsType = types[actionsArgument];
+        Class<?> clickType = types[clickArgument];
+        Method askActions = single(actionsType);
+        Method reportClick = single(clickType);
+        int item = itemArgument, actions = actionsArgument, click = clickArgument;
+
+        module.hook(menu).intercept(chain -> {
+            Object tile = chain.getArg(item);
+            if (tile == null || context() == null) return chain.proceed();
+            String key = (String) itemId.get(navigation.get(tile));
+            if (key == null) return chain.proceed();
+            Object askOriginal = chain.getArg(actions);
+            Object clickOriginal = chain.getArg(click);
+            // One instance per composition, compared by identity when the click comes back, so
+            // nothing of Library's own is ever mistaken for it.
+            Object[] entry = new Object[1];
+            Object[] args = chain.getArgs().toArray();
+            args[actions] = function(actionsType, in -> {
+                Object result = askActions.invoke(askOriginal, in[0]);
+                if (!(result instanceof List<?> original) || original.isEmpty()) return result;
+                Object added = pinEntry(original.get(0), pins().getStringSet("items", Set.of()).contains(key));
+                if (added == null) return result;
+                entry[0] = actionOf(added);
+                var all = new ArrayList<Object>(original);
+                all.add(added);
+                return listAs(List.class, all);
+            });
+            args[click] = function(clickType, in -> {
+                if (entry[0] != null && in[1] == entry[0]) {
+                    Set<String> next = new HashSet<>(pins().getStringSet("items", Set.of()));
+                    if (!next.remove(key)) next.add(key);
+                    pins().edit().putStringSet("items", next).apply();
+                    write.invoke(revision, (int) read.invoke(revision) + 1);
+                    return null;
+                }
+                return reportClick.invoke(clickOriginal, in[0], in[1], in[2], in[3], in[4]);
+            });
+            return chain.proceed(args);
+        });
+    }
+
+    /** The single abstract method of a function interface, or null if it is not one. */
+    private static Method single(Class<?> type) {
+        Method found = null;
+        for (Method method : type.getDeclaredMethods()) {
+            if (method.isSynthetic() || method.isDefault() || Modifier.isStatic(method.getModifiers())) continue;
+            if (found != null) return null;
+            found = method;
+        }
+        return found;
+    }
+
+    private Field entryAction;
+    private Constructor<?> entryConstructor;
+    private Constructor<?> actionConstructor;
+    private Object orderCategory;
+
+    /** The action an entry carries, which is what a click reports back. */
+    private Object actionOf(Object entry) throws ReflectiveOperationException {
+        return entryAction.get(entry);
+    }
+
+    /**
+     * An entry shaped like the ones already in the list. The action is named PIN or UNPIN because
+     * that is what the menu switches on to choose the pin icon, and what it looks up for the row's
+     * description; both names take the same icon. Nothing removes them — only UPDATE is lifted out
+     * as a primary — and the action never reaches Library's own pin, which is a separate bar the
+     * Navigator does not draw: the click wrapper matches this instance by identity and answers it.
+     */
+    private Object pinEntry(Object sample, boolean pinned) {
+        try {
+            if (entryConstructor == null) {
+                entryConstructor = Arrays.stream(sample.getClass().getDeclaredConstructors())
+                        .filter(c -> c.getParameterCount() == 3).findFirst().orElseThrow();
+                Class<?> actionType = Arrays.stream(entryConstructor.getParameterTypes())
+                        .filter(t -> !t.isPrimitive() && t != String.class).skip(1).findFirst()
+                        .orElseThrow();
+                for (Field field : sample.getClass().getDeclaredFields()) {
+                    if (field.getType() == actionType) entryAction = accessible(field);
+                }
+                actionConstructor = Arrays.stream(actionType.getDeclaredConstructors())
+                        .filter(c -> c.getParameterCount() == 8).findFirst().orElseThrow();
+                actionConstructor.setAccessible(true);
+                orderCategory = enumNamed(actionConstructor.getParameterTypes()[0], "ITEM_ORDER");
+            }
+            Object action = actionConstructor.newInstance(orderCategory, null,
+                    pinned ? "UNPIN" : "PIN", Collections.emptyList(), false, true, false, false);
+            Object[] made = new Object[3];
+            Class<?>[] shape = entryConstructor.getParameterTypes();
+            for (int i = 0; i < shape.length; i++) {
+                if (shape[i] == String.class) made[i] = pinned ? "Unpin from top" : "Pin to top";
+                else if (shape[i].isInstance(action)) made[i] = action;
+                else made[i] = fieldOfType(sample, shape[i]);
+            }
+            return entryConstructor.newInstance(made);
+        } catch (Throwable error) {
+            module.say(Log.WARN, TAG, "Could not build the pin entry", error);
+            return null;
+        }
+    }
+
+    private static Object fieldOfType(Object owner, Class<?> type) throws ReflectiveOperationException {
+        for (Field field : owner.getClass().getDeclaredFields()) {
+            if (field.getType() == type) return accessible(field).get(owner);
+        }
+        return null;
+    }
+
     // ----------------------------------------------------------------- Helpers
+
+    private static String shortName(Object value) {
+        if (value == null) return "null";
+        String name = value.getClass().getName();
+        return name.substring(name.lastIndexOf('.') + 1) + (value instanceof Enum<?> e ? ":" + e.name() : "");
+    }
 
     private interface Function { Object invoke(Object[] args) throws Throwable; }
     private interface Body { Object run() throws Throwable; }

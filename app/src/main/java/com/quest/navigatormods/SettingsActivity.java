@@ -117,12 +117,12 @@ public final class SettingsActivity extends AppCompatActivity {
         toggle("Move launcher apps into the library", "promote_apps", true);
         toggle("High-resolution original icons", "high_res_icons", true);
         toggle("Store names and artwork", "store_metadata", true);
-        text("Looks up names and Meta's own artwork for sideloaded apps and saves them. "
-                + "They appear the next time Library asks for the app.", 14, 0xffb6bfce);
+        text("Looks up names and store artwork for sideloaded apps in the community catalogue and "
+                + "saves them. They appear the next time Library asks for the app.", 14, 0xffb6bfce);
         toggle("Prefer square cover art", "store_covers", true);
         text("On, tiles use the store's square art, as they do for store apps; off, they use the "
-                + "app icon. The other one, then the app's own icon, fill in where it is missing. "
-                + "Apps with layered store icons always get those.", 14, 0xffb6bfce);
+                + "store icon. The other one, then the app's own icon, fill in where it is "
+                + "missing.", 14, 0xffb6bfce);
         clearArtworkButton();
 
         section("App safety");
