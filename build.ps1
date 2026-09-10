@@ -1,6 +1,7 @@
 param(
     [string]$JavaHome = $env:JAVA_HOME,
     [string]$AndroidSdk = $env:ANDROID_HOME,
+    [switch]$SkipBuild,
     [switch]$RestartLauncher,
     [switch]$Log
 )
@@ -21,25 +22,32 @@ $propertiesPath = Join-Path $PSScriptRoot 'gradle.properties'
 $properties = Get-Content $propertiesPath -Raw
 $versionMatch = [regex]::Match($properties, '(?m)^moduleVersionCode=(\d+)\r?$')
 if (!$versionMatch.Success) { throw 'Missing moduleVersionCode in gradle.properties.' }
-$nextVersion = [int]$versionMatch.Groups[1].Value + 1
+$currentVersion = [int]$versionMatch.Groups[1].Value
+$nextVersion = $currentVersion + 1
 
 Push-Location $PSScriptRoot
 try {
-    # assembleDebug automatically signs with the persistent Android debug key.
-    & .\gradlew.bat :app:assembleDebug "-PmoduleVersionCode=$nextVersion"
-    if ($LASTEXITCODE -ne 0) { throw 'Build failed; version was not incremented.' }
-
     $apk = Join-Path $PSScriptRoot 'build\app\outputs\apk\debug\app-debug.apk'
-    & $apksigner verify --verbose --print-certs $apk
-    if ($LASTEXITCODE -ne 0) { throw 'Signature verification failed; version was not incremented.' }
+    if ($SkipBuild) {
+        if (!(Test-Path -LiteralPath $apk)) { throw 'No existing debug APK. Run without -SkipBuild first.' }
+        $output = $apk
+        Write-Host "Using existing APK: $output"
+    } else {
+        # assembleDebug automatically signs with the persistent Android debug key.
+        & .\gradlew.bat :app:assembleDebug "-PmoduleVersionCode=$nextVersion"
+        if ($LASTEXITCODE -ne 0) { throw 'Build failed; version was not incremented.' }
 
-    $builds = Join-Path $PSScriptRoot 'builds'
-    New-Item -ItemType Directory -Path $builds -Force > $null
-    $output = Join-Path $builds "QuestNavigatorMods-1.0.$nextVersion.apk"
-    Copy-Item -LiteralPath $apk -Destination $output
-    $properties = $properties -replace '(?m)^moduleVersionCode=\d+', "moduleVersionCode=$nextVersion"
-    Set-Content -LiteralPath $propertiesPath -Value $properties -NoNewline -Encoding UTF8
-    Write-Host "Built and debug-signed: $output"
+        & $apksigner verify --verbose --print-certs $apk
+        if ($LASTEXITCODE -ne 0) { throw 'Signature verification failed; version was not incremented.' }
+
+        $builds = Join-Path $PSScriptRoot 'builds'
+        New-Item -ItemType Directory -Path $builds -Force > $null
+        $output = Join-Path $builds "QuestNavigatorMods-1.0.$nextVersion.apk"
+        Copy-Item -LiteralPath $apk -Destination $output
+        $properties = $properties -replace '(?m)^moduleVersionCode=\d+', "moduleVersionCode=$nextVersion"
+        Set-Content -LiteralPath $propertiesPath -Value $properties -NoNewline -Encoding UTF8
+        Write-Host "Built and debug-signed: $output"
+    }
 
     try {
         $adb = Join-Path $AndroidSdk 'platform-tools\adb.exe'

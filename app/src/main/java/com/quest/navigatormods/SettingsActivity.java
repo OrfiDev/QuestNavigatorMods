@@ -2,9 +2,11 @@ package com.quest.navigatormods;
 
 import androidx.appcompat.app.AppCompatActivity;
 import android.content.SharedPreferences;
+import android.content.ClipData;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.View;
 import com.google.android.material.button.MaterialButton;
@@ -16,6 +18,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.IntFunction;
 
 import io.github.libxposed.service.XposedService;
@@ -96,18 +100,19 @@ public final class SettingsActivity extends AppCompatActivity {
         toggle("Sidebar rows from the top", "top_sidebar", true);
         text("On, the rows start from the top, dropped clear of it, and hold still when Sort comes "
                 + "and goes. Off, Library centres them and they shift by half a row.", 14, 0xffb6bfce);
+        toggle("Pin to top menu entry", "pinning", false);
+        text("Off by default: Library already has its own pin to top.", 14, 0xffb6bfce);
 
         section("Show and hide");
         submenu("Sidebar tabs", () -> {
-            text("On hides the tab. Search and Sort always stay, and a tab this Library does not "
-                    + "have is a switch that does nothing.", 14, 0xffb6bfce);
-            for (String tab : Hidden.TABS) toggle(Hidden.label(tab), Hidden.tabKey(tab), Hidden.tabHidden(tab));
+            text("Off hides the tab. Search and Sort always stay, and a tab this Library does not "
+                    + "have, or has nothing to put in, is a switch that does nothing.", 14, 0xffb6bfce);
+            for (String tab : Hidden.TABS) toggle(Hidden.label(tab), Hidden.tabKey(tab), Hidden.tabShown(tab));
         });
         submenu("Bottom bar", () -> {
-            text("On hides the button.", 14, 0xffb6bfce);
-            for (String button : Hidden.BUTTONS) {
-                toggle(Hidden.label(button), Hidden.buttonKey(button), Hidden.buttonHidden(button));
-            }
+            text("Use each switch to show or hide an item. Long-press and drag a row to reorder it.",
+                    14, 0xffb6bfce);
+            bottomBarEditor();
         });
         toggle("Allow hiding any app", "hide_any_app", true);
         text("Library will not offer Hide on Store, Chats or the other system apps. On, every tile's "
@@ -194,6 +199,73 @@ public final class SettingsActivity extends AppCompatActivity {
         control.setChecked(preferences.getBoolean(key, defaultValue));
         control.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean(key, checked).apply());
         content.addView(control, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void bottomBarEditor() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        content.addView(panel, new LinearLayout.LayoutParams(-1, -2));
+        List<String> order = new ArrayList<>(Hidden.buttonOrder(
+                preferences.getString(Hidden.BUTTON_ORDER_KEY, null)));
+        drawBottomBarEditor(panel, order);
+        panel.setOnDragListener((view, event) -> reorderDrag(panel, order, event));
+    }
+
+    private void drawBottomBarEditor(LinearLayout panel, List<String> order) {
+        panel.removeAllViews();
+        for (String item : order) {
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setTag(item);
+            MaterialSwitch control = new MaterialSwitch(this);
+            control.setText(Hidden.label(item));
+            control.setTextSize(16);
+            control.setTextColor(Color.WHITE);
+            control.setChecked(preferences.getBoolean(
+                    Hidden.buttonKey(item), Hidden.buttonShown(item)));
+            control.setOnCheckedChangeListener((button, checked) ->
+                    preferences.edit().putBoolean(Hidden.buttonKey(item), checked).apply());
+            row.addView(control, new LinearLayout.LayoutParams(0, dp(56), 1));
+            TextView handle = new TextView(this);
+            handle.setText("☰");
+            handle.setTextSize(24);
+            handle.setTextColor(0xffb6bfce);
+            handle.setGravity(Gravity.CENTER);
+            row.addView(handle, new LinearLayout.LayoutParams(dp(56), dp(56)));
+            View.OnLongClickListener drag = view -> {
+                row.startDragAndDrop(ClipData.newPlainText("bottom-bar-item", item),
+                        new View.DragShadowBuilder(row), item, 0);
+                return true;
+            };
+            row.setOnLongClickListener(drag);
+            handle.setOnLongClickListener(drag);
+            panel.addView(row, new LinearLayout.LayoutParams(-1, dp(56)));
+        }
+    }
+
+    private boolean reorderDrag(LinearLayout panel, List<String> order, DragEvent event) {
+        if (!(event.getLocalState() instanceof String item) || !order.contains(item)) return false;
+        if (event.getAction() == DragEvent.ACTION_DRAG_LOCATION) {
+            int from = order.indexOf(item);
+            int to = panel.getChildCount() - 1;
+            for (int i = 0; i < panel.getChildCount(); i++) {
+                View child = panel.getChildAt(i);
+                if (event.getY() < child.getTop() + child.getHeight() / 2f) {
+                    to = i;
+                    break;
+                }
+            }
+            if (to != from) {
+                View row = panel.getChildAt(from);
+                panel.removeViewAt(from);
+                panel.addView(row, to);
+                order.remove(from);
+                order.add(to, item);
+                preferences.edit().putString(
+                        Hidden.BUTTON_ORDER_KEY, String.join(",", order)).apply();
+            }
+        }
+        return true;
     }
 
     private void slider(String title, String key, int minimum, int maximum, int defaultValue,

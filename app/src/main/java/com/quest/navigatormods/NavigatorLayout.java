@@ -210,13 +210,22 @@ final class NavigatorLayout {
         if (tabVisible == null) throw new IllegalStateException("Missing tab visibility field");
         module.hook(itemConstructor).intercept(chain -> {
             Object[] args = chain.getArgs().toArray();
-            if (hidden((Enum<?>) args[0])) args[2] = false;
+            Enum<?> tab = (Enum<?>) args[0];
+            // A secret tab is never visible on its own, so it is written either way; the rest keep
+            // Library's own answer, which turns Hidden, PC VR, Prototypes and Unknown sources on
+            // as soon as they hold something.
+            if (Hidden.TABS_SECRET.contains(tab.name())) args[2] = tabShown(tab);
+            else if (!tabShown(tab)) args[2] = false;
             return chain.proceed(args);
         });
     }
 
-    private boolean hidden(Enum<?> tab) {
-        return settings.getBoolean(Hidden.tabKey(tab.name()), Hidden.tabHidden(tab.name()));
+    private boolean tabShown(Enum<?> tab) {
+        return tabShown(tab.name());
+    }
+
+    private boolean tabShown(String tab) {
+        return settings.getBoolean(Hidden.tabKey(tab), Hidden.tabShown(tab));
     }
 
     // ----------------------------------------------------------------- Sidebar
@@ -410,7 +419,7 @@ final class NavigatorLayout {
             List<Object> buttons = new ArrayList<>();
             for (Object item : (List<?>) tabs.get(state)) {
                 Enum<?> tab = (Enum<?>) tabField.get(item);
-                if (tab.name().equals("STORE") || hidden(tab)) continue;
+                if (tab.name().equals("STORE") || !tabShown(tab)) continue;
                 String label = context().getString((int) title.invoke(tab, context()));
                 Object click = function(labelButton.getParameterTypes()[7], ignored -> navigate.invoke(onNavigate, tab));
                 Object buttonContent = function(spatialButton.getParameterTypes()[3], call -> {
@@ -499,7 +508,7 @@ final class NavigatorLayout {
             Object[] args = chain.getArgs().toArray();
             args[14] = false; // Expanded tabs replace the tab picker, not Search or Sort.
             args[4] = null; // Use Store's original icon, with its text, instead of the image-only control.
-            if (settings.getBoolean("hide_store", true)) args[13] = false;
+            if (!tabShown("STORE")) args[13] = false;
             args[12] = (int) args[12] & ~(16 | 32 | 256);
             return chain.proceed(args);
         });
@@ -513,13 +522,26 @@ final class NavigatorLayout {
             if (!librarySidebars.contains(sidebar)) return chain.proceed();
             return withThreadLocal(widenSidebar, true, chain::proceed);
         });
+        // The page indicator and the loading shimmer's trailing spacer are the only other 56 dp
+        // widths Library asks for, and both belong to the content column. The arm cannot rely on
+        // the sidebar column's own width coming first: Compose skips the sidenav layout's body
+        // whenever its arguments are unchanged and recomposes the invalidated children inside that
+        // same skipped call, which is what a late icon or catalogue name does to the grid seconds
+        // after the panel opens. The layout's width then never runs and the arm lands on one of
+        // theirs, taking 140 dp from the grid for as long as that column is not recomposed again.
+        for (String marker : List.of("com.oculus.navigator.common.ui.page.grid.PageIndicatorColumn (",
+                "com.oculus.navigator.common.ui.page.navigatorshimmer.KondoShimmerGridContent (")) {
+            // Optional: a build that draws its page indicator inside the grid has neither, and
+            // then nothing but the sidebar column asks for 56 dp in the first place.
+            for (MethodData column : dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                    .usingStrings(Collections.singletonList(marker), StringMatchType.StartsWith, false)))) {
+                module.hook(column.getMethodInstance(loader))
+                        .intercept(chain -> withThreadLocal(widenSidebar, false, chain::proceed));
+            }
+        }
         module.hook(width).intercept(chain -> {
-            // The sidebar column is the layout's first width. A pass that starts with any other
-            // width is a layout that sizes its column some other way: leave that pass alone rather
-            // than widening whatever asks for 56 next, which is the page indicator, not the column.
-            if (!Boolean.TRUE.equals(widenSidebar.get())) return chain.proceed();
-            widenSidebar.set(false);
-            if ((float) chain.getArg(1) != COLLAPSED_WIDTH) return chain.proceed();
+            if (!Boolean.TRUE.equals(widenSidebar.get())
+                    || (float) chain.getArg(1) != COLLAPSED_WIDTH) return chain.proceed();
             return chain.proceed(new Object[]{chain.getArg(0), LABELLED_WIDTH});
         });
     }
@@ -528,22 +550,78 @@ final class NavigatorLayout {
 
     private void bottomBar(DexKitBridge dex) throws Exception {
         Method bar = method(dex, "com.oculus.navigator.systembar.ui.KondoSystemBar (", 26);
+        Class<?> stateClass = bar.getParameterTypes()[8];
+        Constructor<?> stateConstructor = Arrays.stream(stateClass.getDeclaredConstructors())
+                .filter(c -> c.getParameterCount() == 2 && c.getParameterTypes()[1] == Set.class)
+                .findFirst().orElseThrow();
+        stateConstructor.setAccessible(true);
+        Class<?> tabClass = stateConstructor.getParameterTypes()[0];
+        Field selected = QuestNavigatorMods.onlyField(stateClass, tabClass);
+        Field available = QuestNavigatorMods.onlyField(stateClass, Set.class);
+        Object[] tabs = tabClass.getEnumConstants();
+        Map<Object, Object> expandedStates = new WeakHashMap<>();
+
         module.hook(bar).intercept(chain -> {
-            List<?> original = (List<?>) chain.getArg(14);
-            List<Object> visible = new ArrayList<>();
-            for (Object item : original) {
-                String button = ((Enum<?>) item).name();
-                if (!settings.getBoolean(Hidden.buttonKey(button), Hidden.buttonHidden(button))) {
-                    visible.add(item);
+            List<?> supplied = (List<?>) chain.getArg(14);
+            List<Object> candidates = new ArrayList<>(supplied);
+            if (buttonShown("DIVIDER") && !supplied.isEmpty()) {
+                for (Object item : ((Enum<?>) supplied.get(0)).getDeclaringClass().getEnumConstants()) {
+                    if (((Enum<?>) item).name().equals("DIVIDER") && !candidates.contains(item)) {
+                        candidates.add(item);
+                        break;
+                    }
                 }
             }
-            if (visible.size() == original.size()) return chain.proceed();
+            List<Object> visible = new ArrayList<>(candidates.size());
+            for (Object item : candidates) {
+                String name = ((Enum<?>) item).name();
+                if (!Hidden.BUTTONS.contains(name) || buttonShown(name)) visible.add(item);
+            }
+            List<String> order = Hidden.buttonOrder(settings.getString(Hidden.BUTTON_ORDER_KEY, null));
+            List<Object> orderedButtons = visible.stream()
+                    .filter(item -> Hidden.BUTTONS.contains(((Enum<?>) item).name()))
+                    .sorted((left, right) -> Integer.compare(
+                            order.indexOf(((Enum<?>) left).name()),
+                            order.indexOf(((Enum<?>) right).name())))
+                    .toList();
+            int nextButton = 0;
+            for (int i = 0; i < visible.size(); i++) {
+                if (Hidden.BUTTONS.contains(((Enum<?>) visible.get(i)).name())) {
+                    visible.set(i, orderedButtons.get(nextButton++));
+                }
+            }
+
             Object[] args = chain.getArgs().toArray();
+            Object state = chain.getArg(8);
+            Set<?> originalTabs = (Set<?>) available.get(state);
+            Set<Object> wantedTabs = new HashSet<>(originalTabs);
+            if (tabs != null) {
+                for (Object tab : tabs) {
+                    String name = ((Enum<?>) tab).name();
+                    if (Hidden.BUTTONS_SECRET.contains(name) && buttonShown(name)) wantedTabs.add(tab);
+                }
+            }
+            if (!wantedTabs.equals(originalTabs)) {
+                Object expanded = expandedStates.get(state);
+                if (expanded == null) {
+                    expanded = stateConstructor.newInstance(selected.get(state), wantedTabs);
+                    expandedStates.put(state, expanded);
+                }
+                args[8] = expanded;
+            }
             args[14] = listAs(bar.getParameterTypes()[14], visible);
+            // Store and Browser are the two non-tab items with explicit availability gates.
+            args[19] = buttonShown("STORE");
+            args[20] = buttonShown("BROWSER");
+            args[15] = 0;
             args[16] = 0;
             args[17] = 0;
             return chain.proceed(args);
         });
+    }
+
+    private boolean buttonShown(String button) {
+        return settings.getBoolean(Hidden.buttonKey(button), Hidden.buttonShown(button));
     }
 
     // ------------------------------------------------------------- Hiding apps
@@ -625,6 +703,8 @@ final class NavigatorLayout {
     }
 
     private void pinning(DexKitBridge dex) throws Exception {
+        // Off by default: Library ships its own pin to top.
+        if (!settings.getBoolean("pinning", false)) return;
         Class<?> navigationItem = find(dex, "NavigationItem(itemId=", 0).getMethodInstance(loader).getDeclaringClass();
         Class<?> libraryItem = find(dex, "LibraryNavItem(navigationItem=", 0).getMethodInstance(loader).getDeclaringClass();
         Field navigation = QuestNavigatorMods.onlyField(libraryItem, navigationItem);

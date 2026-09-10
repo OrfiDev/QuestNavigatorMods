@@ -86,9 +86,19 @@ public final class QuestNavigatorMods extends XposedModule {
             Class<?> queryClass = loader.loadClass(AIDL + "PackageInfoArg");
             Class<?> listenerClass = loader.loadClass(AIDL + "IAppManagerListenerOneway$Stub");
             Object creator = infoClass.getField("CREATOR").get(null);
+            Field queryMask = parcelLongField(queryClass, 12);
 
             PackageInfoFields fields = new PackageInfoFields(infoClass, extrasClass);
             Method packageChanged = onlyMethod(listenerClass, infoClass);
+            Class<?> tileImages = loader.loadClass(
+                    "com.oculus.navigator.library.usecase.TileImageUrlsUseCase$invoke$1");
+            hook(tileImages.getDeclaredMethod("invokeSuspend", Object.class)).intercept(chain -> {
+                Object result = chain.proceed();
+                if (sideloaded != null && result instanceof Map<?, ?>) {
+                    return sideloaded.tileImages((Map<String, String>) result);
+                }
+                return result;
+            });
             // This dispatcher forwards to Library's registered listeners; it needs no remote registration.
             Object listener = getInvoker(listenerClass.getDeclaredConstructor()).newInstanceSpecial(
                     loader.loadClass("com.meta.libraries.appmanager.AppManagerClient$binderAppManagerListener$1"));
@@ -102,32 +112,20 @@ public final class QuestNavigatorMods extends XposedModule {
                 return chain.proceed();
             });
 
-            hook(queryClass.getMethod("writeToParcel", Parcel.class, int.class)).intercept(chain -> {
-                Parcel parcel = (Parcel) chain.getArg(0);
-                int start = parcel.dataPosition();
-                Object result = chain.proceed();
-                try {
-                    if (sideloaded != null && sideloaded.wantsScan()) includeSideloaded(parcel, start);
-                } catch (RuntimeException error) {
-                    say(Log.WARN, TAG, "Could not include sideloaded apps", error);
-                }
-                return result;
-            });
-
-            // The paged list query: the last page is topped up with remembered apps the app
-            // manager left out this time (still loading after boot, or an entitlement that lapsed).
-            Method listQuery = onlyMethod(loader.loadClass(AIDL + "IAppManager$Stub$Proxy"), queryClass, int.class, int.class);
+            Class<?> proxyClass = loader.loadClass(AIDL + "IAppManager$Stub$Proxy");
+            Method listQuery = onlyMethod(proxyClass, queryClass, int.class, int.class);
             hook(listQuery).intercept(chain -> {
                 long asked = System.currentTimeMillis();
+                Object query = chain.getArg(0);
                 Object result = chain.proceed();
-                long answered = System.currentTimeMillis();
                 if (sideloaded != null && result instanceof List<?> page) {
                     try {
-                        sideloaded.fill((Parcelable) chain.getArg(0), (int) chain.getArg(1), (int) chain.getArg(2),
-                                (List<Object>) page, (Parcelable.Creator<?>) creator);
+                        sideloaded.fill(queryMask.getLong(query), (Integer) chain.getArg(1),
+                                (Integer) chain.getArg(2), (List<Object>) page);
                     } catch (Throwable error) {
-                        say(Log.WARN, TAG, "Could not fill in remembered apps", error);
+                        say(Log.WARN, TAG, "Could not add launcher apps", error);
                     }
+                    long answered = System.currentTimeMillis();
                     // Only a slow page is worth a line; a normal one is a few milliseconds.
                     long spent = System.currentTimeMillis() - asked;
                     if (spent > 50) {
@@ -153,26 +151,6 @@ public final class QuestNavigatorMods extends XposedModule {
             say(Log.INFO, TAG, "Active");
         } catch (Throwable error) {
             say(Log.ERROR, TAG, "Could not install hooks", error);
-        }
-    }
-
-    /** Widens a package query so the app manager also returns unknown-source apps. */
-    private static void includeSideloaded(Parcel parcel, int start) {
-        int end = parcel.dataPosition();
-        try {
-            parcel.setDataPosition(start);
-            int size = parcel.readInt();
-            if (size < 28 || size != end - start) return;
-            parcel.readLong(); // Field mask: leave it unchanged.
-            long mask = parcel.readLong();
-            // Origin bits: 1 STORE, 2 Q4B, 4 UNKNOWN. 0 means the default (STORE + Q4B). Explicit
-            // PC-only and UNKNOWN-only queries are left alone so those tabs keep their meaning.
-            if (mask == 0) mask = 7;
-            else if ((mask & 4) != 0) mask |= 1;
-            parcel.setDataPosition(start + 12);
-            parcel.writeLong(mask);
-        } finally {
-            parcel.setDataPosition(end);
         }
     }
 
@@ -230,7 +208,7 @@ public final class QuestNavigatorMods extends XposedModule {
 
     /** The PackageInfo fields the module reads and writes, found by AIDL wire order, not name. */
     static final class PackageInfoFields {
-        final Field packageName, displayName, origin, extras, images;
+        final Field id, packageName, displayName, origin, state, extras, images, kind;
 
         PackageInfoFields(Class<?> info, Class<?> extrasClass) throws ReflectiveOperationException {
             extras = onlyField(info, extrasClass);
@@ -252,7 +230,7 @@ public final class QuestNavigatorMods extends XposedModule {
             try {
                 ((Parcelable) probe).writeToParcel(parcel, 0);
                 parcel.setDataPosition(4);
-                parcel.readString(); // id
+                id = Objects.requireNonNull(markers.get(parcel.readString()));
                 packageName = Objects.requireNonNull(markers.get(parcel.readString()));
                 displayName = Objects.requireNonNull(markers.get(parcel.readString()));
                 parcel.readString(); // version
@@ -260,6 +238,8 @@ public final class QuestNavigatorMods extends XposedModule {
                 parcel.readLong();
                 parcel.readBoolean();
                 origin = Objects.requireNonNull(markers.get(parcel.readInt()));
+                state = Objects.requireNonNull(markers.get(parcel.readInt()));
+                kind = Objects.requireNonNull(markers.get(parcel.readInt()));
             } finally {
                 parcel.recycle();
             }
@@ -295,5 +275,25 @@ public final class QuestNavigatorMods extends XposedModule {
             found = field;
         }
         return Objects.requireNonNull(found, "Missing field of " + type);
+    }
+
+    /** Finds one of an AIDL parcelable's long fields by its stable wire offset. */
+    static Field parcelLongField(Class<?> owner, int offset) throws ReflectiveOperationException {
+        Object probe = owner.getDeclaredConstructor().newInstance();
+        for (Field field : owner.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers()) || field.getType() != long.class) continue;
+            field.setAccessible(true);
+            field.setLong(probe, 1);
+            Parcel parcel = Parcel.obtain();
+            try {
+                ((Parcelable) probe).writeToParcel(parcel, 0);
+                parcel.setDataPosition(offset);
+                if (parcel.readLong() == 1) return field;
+            } finally {
+                parcel.recycle();
+                field.setLong(probe, 0);
+            }
+        }
+        throw new NoSuchFieldException(owner.getName() + " long at parcel offset " + offset);
     }
 }
