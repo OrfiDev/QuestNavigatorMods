@@ -14,7 +14,7 @@ An Xposed module that fixes the Horizon Navigator (Quest Library) panel, with a 
 - **Sideloaded apps in the normal library.** Anything with a launcher shortcut moves out of Unknown Sources into All and Apps, with a real name and icon. Apps without one stay put.
 - **Pin to top.** In every app's menu, above whatever sort order is selected.
 - **No modding popup.** The "Restore App" nag on every launch of a modified store app is skipped.
-- **Icons from [MetaMetadata](https://github.com/threethan/MetaMetadata).** The app's real icon is used instead of the generic one, and the name is taken from MetaMetadata if available. Falls back to the app's own built in name and icon if not.
+- **Icons from [MetaMetadata](https://github.com/threethan/MetaMetadata).** The app's real icon is used instead of the generic one, and the name is taken from MetaMetadata if available. Falls back to the app's own built in name and icon if not. Note that since I removed the Quest official icons and MetaMetadata doesn't have foreground/background separation, some apps might not have the cool floating effect.
 
 ## Installing
 

@@ -22,20 +22,28 @@ final class Hidden {
             "DOWNLOADS", "HIDDEN", "UNKNOWN_SOURCES", "PCVR", "PROTOTYPES", "FOR_WORK", "FOR_SCHOOL",
             "EMPLOYEE_ONLY");
 
-    /** Bottom-bar buttons, without the two that are spacing rather than buttons. */
+    /**
+     * Bottom-bar buttons, without the two that are spacing rather than buttons. Search is not one of
+     * them: Library offers it only in the search-first bar its own firmware flag selects, and every
+     * other bar leaves it out of the destinations it will navigate to. Forcing it on there starts a
+     * second task of Library's own app, which VR Shell places as a panel of its own that outlives
+     * Library and can only be cleared by restarting the headset.
+     */
     static final List<String> BUTTONS = List.of("ME", "STORE", "BROWSER", "NOTIFICATIONS",
-            "PEOPLE", "SEARCH", "LIBRARY", "QUICK_CONTROLS", "PERSONAL_DISPLAY", "DIVIDER",
-            "WAYFINDER");
+            "PEOPLE", "LIBRARY", "QUICK_CONTROLS", "PERSONAL_DISPLAY", "DIVIDER", "WAYFINDER");
     static final String BUTTON_ORDER_KEY = "bottom_bar_order";
 
-    /** Sidebar tabs Library keeps to itself and must be added rather than merely unhidden. */
+    /**
+     * Sidebar tabs Library keeps to itself and must be added rather than merely unhidden. The bottom
+     * bar needs no such list: Store and Browser are its own parameters, and the rest it decides from
+     * the destinations it will navigate to, which is not ours to add to.
+     */
     static final Set<String> TABS_SECRET = Set.of("APPS", "EMPLOYEE_ONLY");
-    static final Set<String> BUTTONS_SECRET = Set.of("STORE", "BROWSER", "SEARCH");
 
     /** Where each switch starts, secret or not. Everything not named here starts on. */
     private static final Set<String> TABS_OFF = Set.of("APPS", "STORE", "HORIZON_PLUS", "WORLDS");
     private static final Set<String> BUTTONS_OFF = Set.of(
-            "ME", "PEOPLE", "STORE", "BROWSER", "SEARCH", "DIVIDER");
+            "ME", "PEOPLE", "STORE", "BROWSER", "DIVIDER");
     private static final Map<String, String> NAMES = Map.of(
             "HORIZON_PLUS", "Horizon+", "PCVR", "PC VR");
 

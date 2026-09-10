@@ -550,16 +550,6 @@ final class NavigatorLayout {
 
     private void bottomBar(DexKitBridge dex) throws Exception {
         Method bar = method(dex, "com.oculus.navigator.systembar.ui.KondoSystemBar (", 26);
-        Class<?> stateClass = bar.getParameterTypes()[8];
-        Constructor<?> stateConstructor = Arrays.stream(stateClass.getDeclaredConstructors())
-                .filter(c -> c.getParameterCount() == 2 && c.getParameterTypes()[1] == Set.class)
-                .findFirst().orElseThrow();
-        stateConstructor.setAccessible(true);
-        Class<?> tabClass = stateConstructor.getParameterTypes()[0];
-        Field selected = QuestNavigatorMods.onlyField(stateClass, tabClass);
-        Field available = QuestNavigatorMods.onlyField(stateClass, Set.class);
-        Object[] tabs = tabClass.getEnumConstants();
-        Map<Object, Object> expandedStates = new WeakHashMap<>();
 
         module.hook(bar).intercept(chain -> {
             List<?> supplied = (List<?>) chain.getArg(14);
@@ -592,27 +582,12 @@ final class NavigatorLayout {
             }
 
             Object[] args = chain.getArgs().toArray();
-            Object state = chain.getArg(8);
-            Set<?> originalTabs = (Set<?>) available.get(state);
-            Set<Object> wantedTabs = new HashSet<>(originalTabs);
-            if (tabs != null) {
-                for (Object tab : tabs) {
-                    String name = ((Enum<?>) tab).name();
-                    if (Hidden.BUTTONS_SECRET.contains(name) && buttonShown(name)) wantedTabs.add(tab);
-                }
-            }
-            if (!wantedTabs.equals(originalTabs)) {
-                Object expanded = expandedStates.get(state);
-                if (expanded == null) {
-                    expanded = stateConstructor.newInstance(selected.get(state), wantedTabs);
-                    expandedStates.put(state, expanded);
-                }
-                args[8] = expanded;
-            }
             args[14] = listAs(bar.getParameterTypes()[14], visible);
             // Store and Browser are the two non-tab items with explicit availability gates.
             args[19] = buttonShown("STORE");
             args[20] = buttonShown("BROWSER");
+            // The three change masks, so the bar compares the substituted list itself. Argument 18
+            // is the default mask and has to survive: the modifier it stands in for arrives null.
             args[15] = 0;
             args[16] = 0;
             args[17] = 0;
