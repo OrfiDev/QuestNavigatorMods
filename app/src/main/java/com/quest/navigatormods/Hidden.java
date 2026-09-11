@@ -18,7 +18,7 @@ final class Hidden {
      * all is Library's own call — the first two once they hold something, the other two on a work
      * or school headset — and forcing one on elsewhere gives a tab with nothing behind it.
      */
-    static final List<String> TABS = List.of("ALL", "APPS", "STORE", "HORIZON_PLUS", "WORLDS",
+    static final List<String> TABS = List.of("ALL", "STORE", "HORIZON_PLUS", "WORLDS",
             "DOWNLOADS", "HIDDEN", "UNKNOWN_SOURCES", "PCVR", "PROTOTYPES", "FOR_WORK", "FOR_SCHOOL",
             "EMPLOYEE_ONLY");
 
@@ -38,10 +38,10 @@ final class Hidden {
      * bar needs no such list: Store and Browser are its own parameters, and the rest it decides from
      * the destinations it will navigate to, which is not ours to add to.
      */
-    static final Set<String> TABS_SECRET = Set.of("APPS", "EMPLOYEE_ONLY");
+    static final Set<String> TABS_SECRET = Set.of("EMPLOYEE_ONLY");
 
     /** Where each switch starts, secret or not. Everything not named here starts on. */
-    private static final Set<String> TABS_OFF = Set.of("APPS", "STORE", "HORIZON_PLUS", "WORLDS");
+    private static final Set<String> TABS_OFF = Set.of("STORE", "HORIZON_PLUS", "WORLDS");
     private static final Set<String> BUTTONS_OFF = Set.of(
             "ME", "PEOPLE", "STORE", "BROWSER", "DIVIDER");
     private static final Map<String, String> NAMES = Map.of(
