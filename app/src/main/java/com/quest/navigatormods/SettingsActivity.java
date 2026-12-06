@@ -1,8 +1,13 @@
 package com.quest.navigatormods;
 
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.ClipData;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -19,7 +24,12 @@ import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.IntFunction;
 
 import io.github.libxposed.service.XposedService;
@@ -96,6 +106,9 @@ public final class SettingsActivity extends AppCompatActivity {
         text("Tiles shrink to fit the rows on a page. Raise the columns to fill the width again.",
                 14, 0xffb6bfce);
         slider("Page animation", "page_speed", 1, 4, 2, value -> value + "× speed");
+        toggle("Separate folder grid", "custom_collection_grid", false);
+        slider("Folder columns", "collection_columns", 4, 8, 6, value -> value + " columns");
+        slider("Folder rows", "collection_rows", 2, 6, 4, value -> value + " rows");
 
         section("Navigation");
         toggle("Expanded left tabs", "sidebar", true);
@@ -103,6 +116,9 @@ public final class SettingsActivity extends AppCompatActivity {
         toggle("Sidebar rows from the top", "top_sidebar", true);
         text("On, the rows start from the top, dropped clear of it, and hold still when Sort comes "
                 + "and goes. Off, Library centres them and they shift by half a row.", 14, 0xffb6bfce);
+        defaultTabButton();
+        collectionBarButton();
+        toggle("Hide Horizon+ banner", "hide_horizon_plus_banner", false);
         toggle("Pin to top menu entry", "pinning", false);
         text("Off by default: Library already has its own pin to top.", 14, 0xffb6bfce);
 
@@ -117,9 +133,20 @@ public final class SettingsActivity extends AppCompatActivity {
                     14, 0xffb6bfce);
             bottomBarEditor();
         });
+        submenu("Status indicators", () -> {
+            toggle("Battery percentage", "battery_percentage", false);
+            for (String item : Hidden.STATUS_INDICATORS) {
+                toggle(Hidden.label(item), Hidden.statusKey(item), true);
+            }
+        });
+        submenu("Wayfinder menu", () -> {
+            text("Show, hide, or long-press and drag to reorder Wayfinder menu items.", 14, 0xffb6bfce);
+            wayfinderEditor();
+        });
         toggle("Allow hiding any app", "hide_any_app", true);
         text("Library will not offer Hide on Store, Chats or the other system apps. On, every tile's "
                 + "menu offers it, and the Hidden section unhides them again.", 14, 0xffb6bfce);
+        toggle("One-click hide (skip confirmation)", "one_click_hide", false);
 
         section("Sideloaded apps");
         toggle("Move launcher apps into the library", "promote_apps", true);
@@ -131,6 +158,7 @@ public final class SettingsActivity extends AppCompatActivity {
         text("On, tiles use the store's square art, as they do for store apps; off, they use the "
                 + "store icon. The other one, then the app's own icon, fill in where it is "
                 + "missing.", 14, 0xffb6bfce);
+        submenu("Keep in Unknown Sources", () -> excludedSideloadedEditor());
         clearArtworkButton();
 
         section("App safety");
@@ -211,7 +239,7 @@ public final class SettingsActivity extends AppCompatActivity {
         List<String> order = new ArrayList<>(Hidden.buttonOrder(
                 preferences.getString(Hidden.BUTTON_ORDER_KEY, null)));
         drawBottomBarEditor(panel, order);
-        panel.setOnDragListener((view, event) -> reorderDrag(panel, order, event));
+        panel.setOnDragListener((view, event) -> reorderDrag(panel, order, Hidden.BUTTON_ORDER_KEY, event));
 
         MaterialButton addDivider = new MaterialButton(this);
         addDivider.setText("Add divider");
@@ -279,7 +307,7 @@ public final class SettingsActivity extends AppCompatActivity {
         }
     }
 
-    private boolean reorderDrag(LinearLayout panel, List<String> order, DragEvent event) {
+    private boolean reorderDrag(LinearLayout panel, List<String> order, String key, DragEvent event) {
         if (!(event.getLocalState() instanceof String item) || !order.contains(item)) return false;
         if (event.getAction() == DragEvent.ACTION_DRAG_LOCATION) {
             int from = order.indexOf(item);
@@ -297,8 +325,7 @@ public final class SettingsActivity extends AppCompatActivity {
                 panel.addView(row, to);
                 order.remove(from);
                 order.add(to, item);
-                preferences.edit().putString(
-                        Hidden.BUTTON_ORDER_KEY, String.join(",", order)).apply();
+                preferences.edit().putString(key, String.join(",", order)).apply();
             }
         }
         return true;
@@ -337,6 +364,131 @@ public final class SettingsActivity extends AppCompatActivity {
         view.setPadding(0, 0, 0, dp(8));
         content.addView(view, new LinearLayout.LayoutParams(-1, -2));
         return view;
+    }
+
+    private void defaultTabButton() {
+        List<String> values = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        values.add("DEFAULT");
+        labels.add("Default");
+        values.add("REMEMBER");
+        labels.add("Remember last");
+        for (String tab : Hidden.TABS) {
+            values.add(tab);
+            labels.add(Hidden.label(tab));
+        }
+        choiceButton("Default tab", "default_tab", "DEFAULT", values, labels);
+    }
+
+    private void collectionBarButton() {
+        choiceButton("System bar in folders", "collection_system_bar", "DEFAULT",
+                List.of("DEFAULT", "SHOW", "HIDE"),
+                List.of("Default", "Always show", "Always hide"));
+    }
+
+    private void choiceButton(String title, String key, String defaultValue,
+                              List<String> values, List<String> labels) {
+        MaterialButton button = new MaterialButton(this);
+        Runnable updateText = () -> {
+            String current = preferences.getString(key, defaultValue);
+            int idx = values.indexOf(current);
+            button.setText(title + ": " + (idx >= 0 ? labels.get(idx) : current));
+        };
+        updateText.run();
+        button.setAllCaps(false);
+        button.setOnClickListener(view -> new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+                    preferences.edit().putString(key, values.get(which)).apply();
+                    updateText.run();
+                })
+                .show());
+        content.addView(button, new LinearLayout.LayoutParams(-1, dp(56)));
+    }
+
+    private void wayfinderEditor() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        content.addView(panel, new LinearLayout.LayoutParams(-1, -2));
+        List<String> order = new ArrayList<>(Hidden.wayfinderOrder(
+                preferences.getString(Hidden.WAYFINDER_ORDER_KEY, null)));
+        for (String item : order) {
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setTag(item);
+            MaterialSwitch control = new MaterialSwitch(this);
+            control.setText(Hidden.label(item));
+            control.setTextSize(16);
+            control.setTextColor(Color.WHITE);
+            control.setChecked(preferences.getBoolean(Hidden.wayfinderKey(item), true));
+            control.setOnCheckedChangeListener((button, checked) ->
+                    preferences.edit().putBoolean(Hidden.wayfinderKey(item), checked).apply());
+            row.addView(control, new LinearLayout.LayoutParams(0, dp(56), 1));
+            TextView handle = new TextView(this);
+            handle.setText("☰");
+            handle.setTextSize(24);
+            handle.setTextColor(0xffb6bfce);
+            handle.setGravity(Gravity.CENTER);
+            row.addView(handle, new LinearLayout.LayoutParams(dp(56), dp(56)));
+            View.OnLongClickListener drag = view -> {
+                row.startDragAndDrop(ClipData.newPlainText("wayfinder-item", item),
+                        new View.DragShadowBuilder(row), item, 0);
+                return true;
+            };
+            row.setOnLongClickListener(drag);
+            handle.setOnLongClickListener(drag);
+            panel.addView(row, new LinearLayout.LayoutParams(-1, dp(56)));
+        }
+        panel.setOnDragListener((view, event) -> reorderDrag(panel, order, Hidden.WAYFINDER_ORDER_KEY, event));
+    }
+
+    private List<ResolveInfo> launcherApps(boolean sideloadedOnly) {
+        PackageManager pm = getPackageManager();
+        Map<String, ResolveInfo> byPkg = new HashMap<>();
+        for (String cat : new String[]{Intent.CATEGORY_INFO, Intent.CATEGORY_LAUNCHER, Intent.CATEGORY_LEANBACK_LAUNCHER}) {
+            for (ResolveInfo info : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(cat), 0)) {
+                if (info.activityInfo == null || !info.activityInfo.exported) continue;
+                ApplicationInfo app = info.activityInfo.applicationInfo;
+                if (app == null || (app.flags & ApplicationInfo.FLAG_SYSTEM) != 0) continue;
+                if (sideloadedOnly) {
+                    try {
+                        if ("com.oculus.ocms".equals(pm.getInstallSourceInfo(app.packageName).getInstallingPackageName())) {
+                            continue;
+                        }
+                    } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {}
+                }
+                byPkg.putIfAbsent(app.packageName, info);
+            }
+        }
+        List<ResolveInfo> list = new ArrayList<>(byPkg.values());
+        list.sort(Comparator.comparing(r -> r.loadLabel(pm).toString(), String.CASE_INSENSITIVE_ORDER));
+        return list;
+    }
+
+    private void excludedSideloadedEditor() {
+        PackageManager pm = getPackageManager();
+        List<ResolveInfo> apps = launcherApps(true);
+        if (apps.isEmpty()) {
+            text("No sideloaded launcher apps found.", 14, 0xffb6bfce);
+            return;
+        }
+        for (ResolveInfo info : apps) {
+            String pkg = info.activityInfo.packageName;
+            MaterialSwitch control = new MaterialSwitch(this);
+            control.setText(info.loadLabel(pm) + " (" + pkg + ")");
+            control.setTextSize(15);
+            control.setTextColor(Color.WHITE);
+            control.setMinHeight(dp(52));
+            Set<String> current = preferences.getStringSet("excluded_sideloaded", Set.of());
+            control.setChecked(current.contains(pkg));
+            control.setOnCheckedChangeListener((button, checked) -> {
+                Set<String> next = new HashSet<>(preferences.getStringSet("excluded_sideloaded", Set.of()));
+                if (checked) next.add(pkg);
+                else next.remove(pkg);
+                preferences.edit().putStringSet("excluded_sideloaded", next).apply();
+            });
+            content.addView(control, new LinearLayout.LayoutParams(-1, -2));
+        }
     }
 
     private int dp(int value) {

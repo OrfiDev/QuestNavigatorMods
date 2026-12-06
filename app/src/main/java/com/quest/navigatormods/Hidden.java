@@ -33,6 +33,13 @@ final class Hidden {
             "PEOPLE", "LIBRARY", "QUICK_CONTROLS", "PERSONAL_DISPLAY", "DIVIDER", "WAYFINDER");
     static final String BUTTON_ORDER_KEY = "bottom_bar_order";
 
+    static final List<String> WAYFINDER_ITEMS = List.of(
+            "TRAVEL_MR_OR_VR_HOME", "REPORT_ABUSE", "LEAVE", "QUIT");
+    static final String WAYFINDER_ORDER_KEY = "wayfinder_order";
+
+    static final List<String> STATUS_INDICATORS = List.of(
+            "TIME", "WIFI", "BATTERY", "PRIVACY");
+
     /**
      * Sidebar tabs Library keeps to itself and must be added rather than merely unhidden. The bottom
      * bar needs no such list: Store and Browser are its own parameters, and the rest it decides from
@@ -45,7 +52,10 @@ final class Hidden {
     private static final Set<String> BUTTONS_OFF = Set.of(
             "ME", "PEOPLE", "STORE", "BROWSER", "DIVIDER");
     private static final Map<String, String> NAMES = Map.of(
-            "HORIZON_PLUS", "Horizon+", "PCVR", "PC VR");
+            "HORIZON_PLUS", "Horizon+",
+            "PCVR", "PC VR",
+            "TRAVEL_MR_OR_VR_HOME", "Travel / MR / VR Home",
+            "WIFI", "Wi-Fi");
 
     private Hidden() {}
 
@@ -55,6 +65,25 @@ final class Hidden {
 
     static String buttonKey(String button) {
         return "show_button_" + button;
+    }
+
+    static String wayfinderKey(String item) {
+        return "show_wayfinder_" + item;
+    }
+
+    static String statusKey(String item) {
+        return "show_status_" + item;
+    }
+
+    static List<String> wayfinderOrder(String saved) {
+        var order = new java.util.ArrayList<String>();
+        if (saved != null) {
+            for (String name : saved.split(",")) {
+                if (WAYFINDER_ITEMS.contains(name) && !order.contains(name)) order.add(name);
+            }
+        }
+        for (String name : WAYFINDER_ITEMS) if (!order.contains(name)) order.add(name);
+        return order;
     }
 
     static boolean isDivider(String name) {

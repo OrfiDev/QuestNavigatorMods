@@ -70,6 +70,10 @@ final class NavigatorLayout {
                 part("tabs", () -> tabs(dex));
                 part("sidebar", () -> sidebar(dex));
                 part("bottom bar", () -> bottomBar(dex));
+                part("status indicators", () -> statusIndicators(dex));
+                part("battery percentage", () -> batteryPercentage(dex));
+                part("wayfinder menu", () -> wayfinderMenu(dex));
+                part("feature gates", () -> featureGates(dex));
                 part("hiding any app", () -> unlockHiding(dex));
                 part("pinning apps", () -> pinning(dex));
             }
@@ -148,22 +152,31 @@ final class NavigatorLayout {
         // Preserve Navigator's own sizing formulas and assets, including drag/drop geometry.
         int stockRows = ((List<?>) rows.get(null)).size();
         float stockWidth = width.getFloat(null);
+        boolean customCollections = settings.getBoolean("custom_collection_grid", false);
+        int colColumns = customCollections
+                ? Math.max(4, Math.min(8, settings.getInt("collection_columns", columns))) : columns;
+        int colRowCount = customCollections
+                ? Math.max(2, Math.min(6, settings.getInt("collection_rows", rowCount))) : rowCount;
         List<Integer> counts = new ArrayList<>();
         List<Integer> even = new ArrayList<>();
         for (int row = 0; row < rowCount; row++) {
             counts.add(aligned || row % 2 == 1 ? columns : columns - 1);
-            even.add(columns);
+        }
+        for (int row = 0; row < colRowCount; row++) {
+            even.add(colColumns);
         }
 
         // A tile is sized from the reference width alone, so a row only fits if the reference grows
         // with the rows: a page is 202 tall per row plus 18 between, against the stock width.
-        float rowSpan = stockWidth * page(rowCount) / page(stockRows);
-        float columnSpan = columns * 160f + (columns - 1) * 88f + 80f;
+        int maxCols = Math.max(columns, colColumns);
+        int maxRows = Math.max(rowCount, colRowCount);
+        float rowSpan = stockWidth * page(maxRows) / page(stockRows);
+        float columnSpan = maxCols * 160f + (maxCols - 1) * 88f + 80f;
         float span = Math.max(columnSpan, rowSpan);
 
         rows.set(null, listAs(rows.getType(), counts));
         collectionRows.set(null, listAs(collectionRows.getType(), even));
-        if (maximum != null) maximum.setInt(null, columns);
+        if (maximum != null) maximum.setInt(null, maxCols);
         width.setFloat(null, span);
         // Navigator centres a row by padding it to the reference width.
         float margin = stockPadding == 87f ? 32f : 0f;
@@ -438,8 +451,31 @@ final class NavigatorLayout {
         // --- Hooks ---
 
         // Remember the section arguments for the sidebar body, and provide them as a local.
+        final boolean[] initialTabApplied = {false};
         module.hook(section).intercept(chain -> {
             libraryMenuAnchors.add(chain.getArg(4));
+            Object state = chain.getArg(2);
+            Object onNavigate = chain.getArg(6);
+            if (context() != null && state != null && onNavigate != null) {
+                Enum<?> current = (Enum<?>) selected.get(state);
+                String mode = settings.getString("default_tab", "DEFAULT");
+                SharedPreferences navState = context().getSharedPreferences("navigator_mods_state", Context.MODE_PRIVATE);
+                if (!initialTabApplied[0]) {
+                    initialTabApplied[0] = true;
+                    String desired = "REMEMBER".equals(mode) ? navState.getString("last_tab", null) : mode;
+                    if (desired != null && !"DEFAULT".equals(desired) && (current == null || !desired.equals(current.name()))) {
+                        for (Object item : (List<?>) tabs.get(state)) {
+                            Enum<?> tab = (Enum<?>) tabField.get(item);
+                            if (desired.equals(tab.name())) {
+                                navigate.invoke(onNavigate, tab);
+                                break;
+                            }
+                        }
+                    }
+                } else if ("REMEMBER".equals(mode) && current != null) {
+                    navState.edit().putString("last_tab", current.name()).apply();
+                }
+            }
             return withThreadLocal(sideNavigation, chain.getArgs().toArray(), chain::proceed);
         });
         for (Constructor<?> constructor : sidebarBody.getDeclaringClass().getDeclaredConstructors()) {
@@ -654,6 +690,127 @@ final class NavigatorLayout {
         return settings.getBoolean(Hidden.buttonKey(button), Hidden.buttonShown(button));
     }
 
+    // ------------------------------------------------------ Status & Wayfinder
+
+    private void statusIndicators(DexKitBridge dex) throws Exception {
+        Map<String, String> markers = Map.of(
+                "TIME", "com.oculus.navigator.systembar.ui.systemindicators.KondoTimeText (",
+                "WIFI", "com.oculus.navigator.systembar.ui.systemindicators.KondoWifiIndicator (",
+                "BATTERY", "com.oculus.navigator.systembar.ui.systemindicators.BatteryIndicator (",
+                "PRIVACY", "com.oculus.navigator.systembar.ui.privacyindicator.KondoPrivacyIndicatorView ("
+        );
+        for (var entry : markers.entrySet()) {
+            String key = Hidden.statusKey(entry.getKey());
+            if (settings.getBoolean(key, true)) continue;
+            Method indicator = find(dex, entry.getValue()).getMethodInstance(loader);
+            module.hook(indicator).intercept(chain -> null);
+        }
+    }
+
+    private void batteryPercentage(DexKitBridge dex) throws Exception {
+        if (!settings.getBoolean("battery_percentage", false)) return;
+        Method labeled = find(dex,
+                "com.oculus.navigator.common.ui.components.batteryicon.NavigatorBatteryIconLabeled (")
+                .getMethodInstance(loader);
+        module.hook(labeled).intercept(chain -> {
+            Object[] args = chain.getArgs().toArray();
+            if (args.length >= 6 && args[2] == null && args[3] instanceof Float level) {
+                args[2] = Math.round(level * 100f) + "%";
+                args[5] = 0;
+            }
+            return chain.proceed(args);
+        });
+    }
+
+    private void wayfinderMenu(DexKitBridge dex) throws Exception {
+        Class<?> wayfinderEnum = null;
+        for (var cls : dex.findClass(FindClass.create().matcher(ClassMatcher.create()
+                .usingStrings("TRAVEL_MR_OR_VR_HOME", "REPORT_ABUSE", "QUIT", "LEAVE")))) {
+            Class<?> c = cls.getInstance(loader);
+            if (c.isEnum()) {
+                wayfinderEnum = c;
+                break;
+            }
+        }
+        if (wayfinderEnum == null) throw new IllegalStateException("Missing Wayfinder enum");
+        final Class<?> wayfinderType = wayfinderEnum;
+        MethodData menuData = find(dex, "com.oculus.navigator.systembar.ui.wayfinder.KondoWayfinderMenu (");
+        Method listRenderer = null;
+        for (var invoked : menuData.getInvokes()) {
+            if (!invoked.isConstructor()) continue;
+            for (var lambdaMethod : invoked.getDeclaredClass().getMethods()) {
+                for (var call : lambdaMethod.getInvokes()) {
+                    if (call.isConstructor() || call.getName().startsWith("<")) continue;
+                    Method m = call.getMethodInstance(loader);
+                    if (m.getParameterCount() == 3 && m.getReturnType() == void.class
+                            && List.class.isAssignableFrom(m.getParameterTypes()[0])) {
+                        listRenderer = m;
+                        break;
+                    }
+                }
+                if (listRenderer != null) break;
+            }
+            if (listRenderer != null) break;
+        }
+        if (listRenderer == null) throw new IllegalStateException("Missing Wayfinder menu renderer");
+        final Field[] typeField = {null};
+        module.hook(listRenderer).intercept(chain -> {
+            List<?> original = (List<?>) chain.getArg(0);
+            if (original == null || original.isEmpty()) return chain.proceed();
+            if (typeField[0] == null) {
+                typeField[0] = QuestNavigatorMods.onlyField(original.get(0).getClass(), wayfinderType);
+            }
+            List<String> order = Hidden.wayfinderOrder(settings.getString(Hidden.WAYFINDER_ORDER_KEY, null));
+            List<Object> filtered = new ArrayList<>(original.size());
+            for (Object item : original) {
+                String name = ((Enum<?>) typeField[0].get(item)).name();
+                if (settings.getBoolean(Hidden.wayfinderKey(name), true)) filtered.add(item);
+            }
+            filtered.sort((left, right) -> {
+                try {
+                    return Integer.compare(
+                            order.indexOf(((Enum<?>) typeField[0].get(left)).name()),
+                            order.indexOf(((Enum<?>) typeField[0].get(right)).name()));
+                } catch (IllegalAccessException e) {
+                    return 0;
+                }
+            });
+            Object[] args = chain.getArgs().toArray();
+            args[0] = Collections.unmodifiableList(filtered);
+            return chain.proceed(args);
+        });
+    }
+
+    private void featureGates(DexKitBridge dex) throws Exception {
+        boolean hideBanner = settings.getBoolean("hide_horizon_plus_banner", false);
+        String collectionBar = settings.getString("collection_system_bar", "DEFAULT");
+        if (!hideBanner && "DEFAULT".equals(collectionBar)) return;
+
+        MethodData sysApps = find(dex, "oc_library:is_systemapp_calculator_enabled", 1);
+        Method gateReader = null;
+        for (var invoked : sysApps.getInvokes()) {
+            if (invoked.getName().startsWith("<")) continue;
+            Method m = invoked.getMethodInstance(loader);
+            if (!Modifier.isStatic(m.getModifiers()) && m.getReturnType() == boolean.class
+                    && Arrays.equals(m.getParameterTypes(), new Class<?>[]{String.class})) {
+                gateReader = m;
+                break;
+            }
+        }
+        if (gateReader == null) throw new IllegalStateException("Missing feature gate reader");
+        module.hook(gateReader).intercept(chain -> {
+            String gate = (String) chain.getArg(0);
+            if (hideBanner && "oc_navigator:platform_subscription_nonsubscriber_banner_cta".equals(gate)) {
+                return false;
+            }
+            if (!"DEFAULT".equals(collectionBar)
+                    && "oc_navigator:is_hide_system_bar_in_collection_view_enabled".equals(gate)) {
+                return "HIDE".equals(collectionBar);
+            }
+            return chain.proceed();
+        });
+    }
+
     // ------------------------------------------------------------- Hiding apps
 
     /** Library refuses these tile types a Hide, and every one of them is an installed app. */
@@ -671,18 +828,25 @@ final class NavigatorLayout {
      * a menu entry with no text on it.
      */
     private void unlockHiding(DexKitBridge dex) throws Exception {
-        if (!settings.getBoolean("hide_any_app", true)) return;
+        boolean hideAny = settings.getBoolean("hide_any_app", true);
+        boolean oneClick = settings.getBoolean("one_click_hide", false);
+        if (!hideAny && !oneClick) return;
         Class<?> provider = dex.findClass(FindClass.create().matcher(ClassMatcher.create()
                 .usingStrings("com.oculus.store", "HIDE", "UNHIDE", "DISABLE_HIDE_CONFIRMATION")))
                 .single().getInstance(loader);
         Class<?> actionClass = null;
+        Object disableHideConfirm = null;
         for (Field field : provider.getDeclaredFields()) {
             if (!Modifier.isStatic(field.getModifiers())) continue;
             field.setAccessible(true);
             if (Set.class.isAssignableFrom(field.getType())) {
-                if (((Set<?>) field.get(null)).contains("com.oculus.store")) field.set(null, Set.of());
+                if (hideAny && ((Set<?>) field.get(null)).contains("com.oculus.store")) field.set(null, Set.of());
             } else {
                 actionClass = field.getType();
+                Object val = field.get(null);
+                if (val != null && String.valueOf(val).contains("DISABLE_HIDE_CONFIRMATION")) {
+                    disableHideConfirm = val;
+                }
             }
         }
         if (actionClass == null) throw new IllegalStateException("Missing the tile action type");
@@ -702,16 +866,34 @@ final class NavigatorLayout {
         if (found == null) throw new IllegalStateException("Missing tile type");
         Field type = found;
         Object asPackage = enumNamed(type.getType(), "PACKAGE_INFO");
+        final Object skipConfirmAction = disableHideConfirm;
 
-        module.hook(actions).intercept(chain ->
-                asOrdinaryApp(chain.getArg(0), type, asPackage, chain::proceed));
-        for (MethodData asked : dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
-                .paramTypes(actionClass, itemClass)))) {
-            if (asked.getName().startsWith("<")) continue;
-            Method lookup = asked.getMethodInstance(loader);
-            if (Modifier.isAbstract(lookup.getModifiers())) continue;
-            module.hook(lookup).intercept(chain ->
-                    asOrdinaryApp(chain.getArg(1), type, asPackage, chain::proceed));
+        module.hook(actions).intercept(chain -> {
+            Object result = hideAny
+                    ? asOrdinaryApp(chain.getArg(0), type, asPackage, chain::proceed)
+                    : chain.proceed();
+            if (oneClick && skipConfirmAction != null && result instanceof Set<?> set && !set.isEmpty()) {
+                boolean hasHide = set.stream().anyMatch(a -> {
+                    String s = String.valueOf(a);
+                    return s.contains("HIDE") && !s.contains("UNHIDE");
+                });
+                if (hasHide && !set.contains(skipConfirmAction)) {
+                    var copy = new HashSet<Object>(set);
+                    copy.add(skipConfirmAction);
+                    return Collections.unmodifiableSet(copy);
+                }
+            }
+            return result;
+        });
+        if (hideAny) {
+            for (MethodData asked : dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                    .paramTypes(actionClass, itemClass)))) {
+                if (asked.getName().startsWith("<")) continue;
+                Method lookup = asked.getMethodInstance(loader);
+                if (Modifier.isAbstract(lookup.getModifiers())) continue;
+                module.hook(lookup).intercept(chain ->
+                        asOrdinaryApp(chain.getArg(1), type, asPackage, chain::proceed));
+            }
         }
     }
 

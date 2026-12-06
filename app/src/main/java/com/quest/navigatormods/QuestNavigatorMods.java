@@ -33,6 +33,7 @@ public final class QuestNavigatorMods extends XposedModule {
     static final String OCMS = "com.oculus.ocms";
     private static final String AIDL = "com.meta.libraries.appmanager.aidl.";
     private static final String LAUNCH_RECEIVER = "com.oculus.ocms.library.receiver.ThirdPartyPackageStartedReceiver";
+    private static final String WARN_SERVICE = "com.oculus.ocms.library.service.ThirdPartyPackageWarnOrBlockIntentService";
 
     private SharedPreferences settings;
     private NavigatorLayout layout;
@@ -197,6 +198,20 @@ public final class QuestNavigatorMods extends XposedModule {
                 }
             }
             if (hooked == 0) throw new IllegalStateException("No onReceive on " + LAUNCH_RECEIVER);
+            try {
+                Class<?> warnService = loader.loadClass(WARN_SERVICE);
+                for (Method method : warnService.getDeclaredMethods()) {
+                    if (!method.getName().equals("onHandleIntent") || Modifier.isAbstract(method.getModifiers())) continue;
+                    hook(method).intercept(chain -> {
+                        if (!settings.getBoolean("hide_unofficial_dialog", true)) return chain.proceed();
+                        say(Log.INFO, TAG, "Skipped ThirdPartyPackageWarnOrBlockIntentService");
+                        return null;
+                    });
+                    hooked++;
+                }
+            } catch (Throwable ignored) {
+                // Optional on older OCMS builds.
+            }
             say(Log.INFO, TAG, "Restore App suppressor active (" + hooked + " hooks) in "
                     + Application.getProcessName());
         } catch (Throwable error) {

@@ -49,6 +49,7 @@ final class Sideloaded {
     private final boolean highResIcons;
     private final boolean storeMetadata;
     private final boolean storeCovers;
+    private final Set<String> excluded;
     private final SharedPreferences labels;
     private final QuestNavigatorMods.PackageInfoFields fields;
     private final Redraw redraw;
@@ -75,6 +76,7 @@ final class Sideloaded {
         this.highResIcons = settings.getBoolean("high_res_icons", true);
         this.storeMetadata = settings.getBoolean("store_metadata", true);
         this.storeCovers = settings.getBoolean("store_covers", true);
+        this.excluded = settings.getStringSet("excluded_sideloaded", Set.of());
         this.fields = fields;
         this.redraw = redraw;
         this.art = new File(context.getFilesDir(), "navigator-art");
@@ -207,6 +209,7 @@ final class Sideloaded {
     }
 
     private boolean isSideloaded(String name) {
+        if (excluded.contains(name)) return false;
         try {
             String installer = context.getPackageManager().getInstallSourceInfo(name)
                     .getInstallingPackageName();
