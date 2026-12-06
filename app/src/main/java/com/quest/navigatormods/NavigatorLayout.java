@@ -109,7 +109,7 @@ final class NavigatorLayout {
         int rowCount = Math.max(2, Math.min(6, settings.getInt("rows", 4)));
         boolean aligned = settings.getBoolean("aligned", true);
 
-        MethodData grid = find(dex, "com.oculus.navigator.common.ui.page.grid.KondoGrid (", 26);
+        MethodData grid = find(dex, "com.oculus.navigator.common.ui.page.grid.KondoGrid (");
         Field rows = null;
         for (var used : grid.getUsingFields()) {
             Field field = used.getField().getFieldInstance(loader);
@@ -132,9 +132,18 @@ final class NavigatorLayout {
         }
         if (collectionRows == null) throw new IllegalStateException("Missing collection dimensions");
         Field width = floatConstant(dimensions, 1358f);
-        Field padding = floatConstant(dimensions, 103f);
-        Field maximum = staticField(dimensions, int.class);
-        if (maximum.getInt(null) != 5) throw new IllegalStateException("Unrecognized grid column count");
+        float stockPadding = 103f;
+        Field padding;
+        try {
+            padding = floatConstant(dimensions, 103f);
+        } catch (IllegalStateException older) {
+            stockPadding = 87f;
+            padding = floatConstant(dimensions, 87f);
+        }
+        Field maximum = optionalStaticField(dimensions, int.class);
+        if (maximum != null && maximum.getInt(null) != 5) {
+            throw new IllegalStateException("Unrecognized grid column count");
+        }
 
         // Preserve Navigator's own sizing formulas and assets, including drag/drop geometry.
         int stockRows = ((List<?>) rows.get(null)).size();
@@ -154,10 +163,11 @@ final class NavigatorLayout {
 
         rows.set(null, listAs(rows.getType(), counts));
         collectionRows.set(null, listAs(collectionRows.getType(), even));
-        maximum.setInt(null, columns);
+        if (maximum != null) maximum.setInt(null, columns);
         width.setFloat(null, span);
         // Navigator centres a row by padding it to the reference width.
-        padding.setFloat(null, (span - columns * 160f - (columns - 1) * 88f) / 2f);
+        float margin = stockPadding == 87f ? 32f : 0f;
+        padding.setFloat(null, (span - columns * 160f - (columns - 1) * 88f - margin) / 2f);
     }
 
     private static float page(int rows) {
@@ -234,7 +244,7 @@ final class NavigatorLayout {
         if (!settings.getBoolean("sidebar", true)) return;
         if (tabClass == null) throw new IllegalStateException("Tabs unavailable");
 
-        Method section = method(dex, "com.oculus.navigator.library.ui.sidenav.SideNavSectionKondoImpl (", 18);
+        Method section = method(dex, "com.oculus.navigator.library.ui.sidenav.SideNavSectionKondoImpl (");
         Method spatialSidebar = method(dex, "com.oculus.navigator.common.ui.components.sidenav.SpatialSideNavKondo (", 5);
         MethodData containerData = find(dex, "com.oculus.navigator.common.ui.components.sidenav.SideNavKondoContainer (", 7);
         Method sidebarContainer = containerData.getMethodInstance(loader);
@@ -244,7 +254,7 @@ final class NavigatorLayout {
         Method labelButton = method(dex, "com.oculus.ocui.compose.button.OCLabelButton (", 11);
         Method sideButtons = method(dex, "com.oculus.navigator.common.ui.components.sidenav.SideNavKondo (", 18);
         Method libraryContent = method(dex, "com.oculus.navigator.library.ui.grid.GridContentKondo.<anonymous> (", 2);
-        Method layout = method(dex, "com.oculus.navigator.common.ui.page.layout.KondoSidenavLayout (", 12);
+        Method layout = method(dex, "com.oculus.navigator.common.ui.page.layout.KondoSidenavLayout (");
         Method popup = method(dex, "com.oculus.ocui.compose.kondo.TitledKondoContextMenu (", 17);
         Method sidebarBody = method(dex, "com.oculus.navigator.library.ui.sidenav.SideNavSectionKondoImpl.<anonymous> (", 2);
         Method provider = compositionLocalProvider(dex);
@@ -271,14 +281,36 @@ final class NavigatorLayout {
         Field tabField = QuestNavigatorMods.onlyField(tabItemClass, tabClass);
         Method title = Arrays.stream(tabClass.getDeclaredMethods())
                 .filter(m -> m.getReturnType() == int.class && Arrays.equals(m.getParameterTypes(), new Class<?>[]{Context.class}))
-                .findFirst().orElseThrow();
+                .findFirst()
+                .orElseGet(() -> Arrays.stream(tabClass.getDeclaredMethods())
+                        .filter(m -> m.getReturnType() == int.class && m.getParameterCount() == 0
+                                && Modifier.isAbstract(m.getModifiers()))
+                        .findFirst().orElseThrow());
         Method navigate = Arrays.stream(section.getParameterTypes()[6].getMethods())
                 .filter(m -> Modifier.isAbstract(m.getModifiers())).findFirst().orElseThrow();
 
-        // Modifier.width(): the only (Modifier, float) -> Modifier that uses the number 10.
+        // Modifier.width(): the only (Modifier, float) -> Modifier that uses the number 10,
+        // or on newer Compose builds, the (Modifier, float) -> Modifier invoked by KondoSidenavLayout.
+        MethodData layoutData = find(dex, "com.oculus.navigator.common.ui.page.layout.KondoSidenavLayout (");
         Class<?> modifier = layout.getParameterTypes()[1];
         Method width = dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
-                .paramTypes(modifier, float.class).returnType(modifier).usingNumbers(10))).single().getMethodInstance(loader);
+                .paramTypes(modifier, float.class).returnType(modifier).usingNumbers(10)))
+                .stream().findFirst().map(m -> {
+                    try { return m.getMethodInstance(loader); }
+                    catch (NoSuchMethodException e) { throw new RuntimeException(e); }
+                }).orElse(null);
+        if (width == null) {
+            for (var invoked : layoutData.getInvokes()) {
+                if (invoked.getName().startsWith("<")) continue;
+                Method m = invoked.getMethodInstance(loader);
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 2 && p[0] == modifier && p[1] == float.class && m.getReturnType() == modifier) {
+                    if (width != null) throw new IllegalStateException("Ambiguous Modifier.width");
+                    width = m;
+                }
+            }
+        }
+        if (width == null) throw new IllegalStateException("Missing Modifier.width");
         Object emptyModifier = Arrays.stream(modifier.getFields())
                 .filter(f -> Modifier.isStatic(f.getModifiers()) && modifier.isAssignableFrom(f.getType()))
                 .findFirst().orElseThrow().get(null);
@@ -330,11 +362,29 @@ final class NavigatorLayout {
         Method provide = Arrays.stream(local.getClass().getMethods())
                 .filter(m -> m.getReturnType() == providedValue && Arrays.equals(m.getParameterTypes(), new Class<?>[]{Object.class}))
                 .findFirst().orElseThrow();
-        Method consume = Arrays.stream(section.getParameterTypes()[0].getMethods())
+        Class<?> composerType = section.getParameterTypes()[0];
+        Method consume = Arrays.stream(composerType.getMethods())
                 .filter(m -> m.getReturnType() == Object.class && m.getParameterCount() == 1 && m.getParameterTypes()[0].isInstance(local))
-                .findFirst().orElseThrow();
-        // Reads the section arguments from a composer, or null outside Library's sidebar.
-        Function inSidebar = args -> consume.invoke(args[0], local);
+                .findFirst().orElse(null);
+        Function inSidebar;
+        if (consume != null) {
+            // Reads the section arguments from a composer, or null outside Library's sidebar.
+            inSidebar = args -> consume.invoke(args[0], local);
+        } else {
+            Method staticConsume = null;
+            for (MethodData candidate : dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                    .modifiers(Modifier.STATIC).returnType(Object.class).paramCount(2)))) {
+                Method m = candidate.getMethodInstance(loader);
+                Class<?>[] p = m.getParameterTypes();
+                if (p[0].isInstance(local) && composerType.isAssignableFrom(p[1])) {
+                    if (staticConsume != null) throw new IllegalStateException("Ambiguous CompositionLocal consume");
+                    staticConsume = m;
+                }
+            }
+            if (staticConsume == null) throw new IllegalStateException("Missing CompositionLocal consume");
+            Method readLocal = staticConsume;
+            inSidebar = args -> readLocal.invoke(null, local, args[0]);
+        }
 
         // Column arrangement / alignment used to left-justify labels.
         Method spacing = null;
@@ -420,7 +470,8 @@ final class NavigatorLayout {
             for (Object item : (List<?>) tabs.get(state)) {
                 Enum<?> tab = (Enum<?>) tabField.get(item);
                 if (tab.name().equals("STORE") || !tabShown(tab)) continue;
-                String label = context().getString((int) title.invoke(tab, context()));
+                String label = context().getString((int) (title.getParameterCount() == 0
+                        ? title.invoke(tab) : title.invoke(tab, context())));
                 Object click = function(labelButton.getParameterTypes()[7], ignored -> navigate.invoke(onNavigate, tab));
                 Object buttonContent = function(spatialButton.getParameterTypes()[3], call -> {
                     labelButton.invoke(null, call[1], call[2], buttonWidth, null,
@@ -549,10 +600,22 @@ final class NavigatorLayout {
     // -------------------------------------------------------------- Bottom bar
 
     private void bottomBar(DexKitBridge dex) throws Exception {
-        Method bar = method(dex, "com.oculus.navigator.systembar.ui.KondoSystemBar (", 26);
+        Method bar = method(dex, "com.oculus.navigator.systembar.ui.KondoSystemBar (");
+        Class<?>[] barTypes = bar.getParameterTypes();
+        int listIdx = -1;
+        for (int i = 0; i < barTypes.length; i++) {
+            if (List.class.isAssignableFrom(barTypes[i])) {
+                listIdx = i;
+                break;
+            }
+        }
+        if (listIdx < 0 || listIdx + 6 >= barTypes.length) {
+            throw new IllegalStateException("Missing KondoSystemBar list parameter");
+        }
+        final int suppliedArg = listIdx;
 
         module.hook(bar).intercept(chain -> {
-            List<?> supplied = (List<?>) chain.getArg(14);
+            List<?> supplied = (List<?>) chain.getArg(suppliedArg);
             List<Object> candidates = new ArrayList<>(supplied);
             if (buttonShown("DIVIDER") && !supplied.isEmpty()) {
                 for (Object item : ((Enum<?>) supplied.get(0)).getDeclaringClass().getEnumConstants()) {
@@ -582,15 +645,15 @@ final class NavigatorLayout {
             }
 
             Object[] args = chain.getArgs().toArray();
-            args[14] = listAs(bar.getParameterTypes()[14], visible);
+            args[suppliedArg] = listAs(bar.getParameterTypes()[suppliedArg], visible);
             // Store and Browser are the two non-tab items with explicit availability gates.
-            args[19] = buttonShown("STORE");
-            args[20] = buttonShown("BROWSER");
-            // The three change masks, so the bar compares the substituted list itself. Argument 18
-            // is the default mask and has to survive: the modifier it stands in for arrives null.
-            args[15] = 0;
-            args[16] = 0;
-            args[17] = 0;
+            args[suppliedArg + 5] = buttonShown("STORE");
+            args[suppliedArg + 6] = buttonShown("BROWSER");
+            // The three change masks, so the bar compares the substituted list itself. Argument
+            // suppliedArg + 4 is the default mask and has to survive: the modifier it stands in for arrives null.
+            args[suppliedArg + 1] = 0;
+            args[suppliedArg + 2] = 0;
+            args[suppliedArg + 3] = 0;
             return chain.proceed(args);
         });
     }
@@ -677,27 +740,36 @@ final class NavigatorLayout {
         return context().getSharedPreferences("navigator_mods_pins", Context.MODE_PRIVATE);
     }
 
+    private volatile Field navigationItemId;
+
+    private String itemId(Object nav) throws ReflectiveOperationException {
+        Field field = navigationItemId;
+        if (field == null) {
+            String text = nav.toString();
+            String prefix = "NavigationItem(itemId=";
+            int start = text.indexOf(prefix);
+            if (start < 0) throw new IllegalStateException("Unexpected NavigationItem string: " + text);
+            int end = text.indexOf(", ", start + prefix.length());
+            String value = end > 0 ? text.substring(start + prefix.length(), end) : text.substring(start + prefix.length());
+            for (Field candidate : nav.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(candidate.getModifiers()) || candidate.getType() != String.class) continue;
+                candidate.setAccessible(true);
+                if (value.equals(candidate.get(nav))) {
+                    navigationItemId = field = candidate;
+                    break;
+                }
+            }
+            if (field == null) throw new IllegalStateException("Missing navigation item ID for " + value);
+        }
+        return (String) field.get(nav);
+    }
+
     private void pinning(DexKitBridge dex) throws Exception {
         // Off by default: Library ships its own pin to top.
         if (!settings.getBoolean("pinning", false)) return;
         Class<?> navigationItem = find(dex, "NavigationItem(itemId=", 0).getMethodInstance(loader).getDeclaringClass();
         Class<?> libraryItem = find(dex, "LibraryNavItem(navigationItem=", 0).getMethodInstance(loader).getDeclaringClass();
         Field navigation = QuestNavigatorMods.onlyField(libraryItem, navigationItem);
-        Class<?> appItem = find(dex, "AppItem(libraryNavItem=", 0).getMethodInstance(loader).getDeclaringClass();
-        Method itemKey = Arrays.stream(appItem.getDeclaredMethods())
-                .filter(m -> m.getReturnType() == String.class && m.getParameterCount() == 0
-                        && !m.getName().equals("toString"))
-                .findFirst().orElseThrow();
-        Field id = null;
-        for (var used : dex.getMethodData(itemKey).getUsingFields()) {
-            Field field = used.getField().getFieldInstance(loader);
-            if (field.getDeclaringClass() == navigationItem && field.getType() == String.class) {
-                if (id != null) throw new IllegalStateException("Ambiguous navigation item ID");
-                id = accessible(field);
-            }
-        }
-        if (id == null) throw new IllegalStateException("Missing navigation item ID");
-        Field itemId = id;
         Class<?> content = find(dex, "NavItemsContent(items=", 0).getMethodInstance(loader).getDeclaringClass();
         Field items = Arrays.stream(content.getDeclaredFields())
                 .filter(f -> !Modifier.isStatic(f.getModifiers()) && List.class.isAssignableFrom(f.getType()))
@@ -723,36 +795,6 @@ final class NavigatorLayout {
                 .filter(m -> !Modifier.isStatic(m.getModifiers()) && m.getReturnType() == void.class
                         && Arrays.equals(m.getParameterTypes(), new Class<?>[]{Object.class}))
                 .findFirst().orElseThrow();
-
-        MethodData pinData = dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
-                .paramCount(5).usingStrings("PIN", "UNPIN"))).single();
-        Method pin = pinData.getMethodInstance(loader);
-        Method factory = null;
-        Method wrapper = null;
-        for (var invoked : pinData.getInvokes()) {
-            if (invoked.getName().startsWith("<")) continue;
-            Method m = invoked.getMethodInstance(loader);
-            Class<?>[] p = m.getParameterTypes();
-            if (!Modifier.isStatic(m.getModifiers())) continue;
-            if (p.length == 3 && p[0].isEnum() && p[1] == String.class && p[2].isInterface()) factory = m;
-            if (p.length == 1 && p[0].isInterface() && m.getReturnType() == pin.getReturnType()) wrapper = m;
-        }
-        if (factory == null || wrapper == null) throw new IllegalStateException("Missing pin menu factories");
-        Method menuItem = factory;
-        Method menuWrapper = wrapper;
-        Object pinIcon = enumNamed(factory.getParameterTypes()[0], "PIN");
-        Object unpinIcon = enumNamed(factory.getParameterTypes()[0], "UNPIN");
-        Method gate = dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
-                .paramCount(0).returnType(boolean.class).usingStrings("oc_globalsearch:is_pin_to_library_enabled")))
-                .single().getMethodInstance(loader);
-        Method appendPin = Arrays.stream(pin.getDeclaringClass().getDeclaredMethods())
-                .filter(m -> m.getReturnType() == void.class && Arrays.asList(m.getParameterTypes()).contains(List.class))
-                .findFirst().orElseThrow();
-        List<Constructor<?>> menus = new ArrayList<>();
-        for (var caller : dex.getMethodData(appendPin).getCallers()) {
-            if (caller.getName().equals("<init>")) menus.add(caller.getConstructorInstance(loader));
-        }
-        if (menus.isEmpty()) throw new IllegalStateException("Missing app menu builders");
 
         // Reorder full content before paging and drag/drop derive their positions. Keep the input
         // untouched so unpinning restores the selected native sort, including manual ordering.
@@ -788,7 +830,7 @@ final class NavigatorLayout {
                     List<Object> first = new ArrayList<>();
                     List<Object> rest = new ArrayList<>();
                     for (Object item : source) {
-                        (pinned.contains(itemId.get(navigation.get(item))) ? first : rest).add(item);
+                        (pinned.contains(itemId(navigation.get(item))) ? first : rest).add(item);
                     }
                     first.addAll(rest);
                     args[contentArgument] = original;
@@ -829,7 +871,7 @@ final class NavigatorLayout {
         module.hook(menu).intercept(chain -> {
             Object tile = chain.getArg(item);
             if (tile == null || context() == null) return chain.proceed();
-            String key = (String) itemId.get(navigation.get(tile));
+            String key = itemId(navigation.get(tile));
             if (key == null) return chain.proceed();
             Object askOriginal = chain.getArg(actions);
             Object clickOriginal = chain.getArg(click);
@@ -964,9 +1006,18 @@ final class NavigatorLayout {
         throw new IllegalStateException("Missing CompositionLocalProvider");
     }
 
+    private MethodData find(DexKitBridge dex, String marker) {
+        return dex.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                .usingStrings(Collections.singletonList(marker), StringMatchType.StartsWith, false))).single();
+    }
+
     private MethodData find(DexKitBridge dex, String marker, int parameters) {
         return dex.findMethod(FindMethod.create().matcher(MethodMatcher.create().paramCount(parameters)
                 .usingStrings(Collections.singletonList(marker), StringMatchType.StartsWith, false))).single();
+    }
+
+    private Method method(DexKitBridge dex, String marker) throws NoSuchMethodException {
+        return find(dex, marker).getMethodInstance(loader);
     }
 
     private Method method(DexKitBridge dex, String marker, int parameters) throws NoSuchMethodException {
@@ -982,7 +1033,7 @@ final class NavigatorLayout {
         return Arrays.stream(type.getEnumConstants()).filter(v -> ((Enum<?>) v).name().equals(name)).findFirst().orElseThrow();
     }
 
-    private static Field staticField(Class<?> owner, Class<?> type) {
+    private static Field optionalStaticField(Class<?> owner, Class<?> type) {
         Field found = null;
         for (Field field : owner.getDeclaredFields()) {
             if (!Modifier.isStatic(field.getModifiers()) || field.getType() != type) continue;
@@ -990,7 +1041,6 @@ final class NavigatorLayout {
             field.setAccessible(true);
             found = field;
         }
-        if (found == null) throw new IllegalStateException("Missing static " + type);
         return found;
     }
 

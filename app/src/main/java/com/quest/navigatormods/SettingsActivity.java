@@ -42,12 +42,14 @@ public final class SettingsActivity extends AppCompatActivity {
             XposedServiceHelper.registerListener(new XposedServiceHelper.OnServiceListener() {
                 @Override
                 public void onServiceBind(XposedService bound) {
+                    android.util.Log.i(QuestNavigatorMods.TAG, "XposedService bound: " + bound);
                     service = bound;
                     refresh();
                 }
 
                 @Override
                 public void onServiceDied(XposedService dead) {
+                    android.util.Log.w(QuestNavigatorMods.TAG, "XposedService died: " + dead);
                     if (service == dead) service = null;
                     refresh();
                 }
@@ -75,6 +77,7 @@ public final class SettingsActivity extends AppCompatActivity {
         try {
             preferences = service == null ? null : service.getRemotePreferences("settings");
         } catch (RuntimeException error) {
+            android.util.Log.e(QuestNavigatorMods.TAG, "getRemotePreferences failed", error);
             preferences = null;
         }
         if (preferences == null) {
