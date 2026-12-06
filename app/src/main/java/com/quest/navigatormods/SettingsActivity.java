@@ -212,6 +212,23 @@ public final class SettingsActivity extends AppCompatActivity {
                 preferences.getString(Hidden.BUTTON_ORDER_KEY, null)));
         drawBottomBarEditor(panel, order);
         panel.setOnDragListener((view, event) -> reorderDrag(panel, order, event));
+
+        MaterialButton addDivider = new MaterialButton(this);
+        addDivider.setText("Add divider");
+        addDivider.setAllCaps(false);
+        addDivider.setOnClickListener(view -> {
+            int n = 2;
+            while (order.contains("DIVIDER_" + n)) n++;
+            String next = "DIVIDER_" + n;
+            int wayfinder = order.indexOf("WAYFINDER");
+            order.add(wayfinder < 0 ? order.size() : wayfinder, next);
+            preferences.edit()
+                    .putBoolean(Hidden.buttonKey(next), true)
+                    .putString(Hidden.BUTTON_ORDER_KEY, String.join(",", order))
+                    .apply();
+            drawBottomBarEditor(panel, order);
+        });
+        content.addView(addDivider, new LinearLayout.LayoutParams(-1, dp(56)));
     }
 
     private void drawBottomBarEditor(LinearLayout panel, List<String> order) {
@@ -229,6 +246,22 @@ public final class SettingsActivity extends AppCompatActivity {
             control.setOnCheckedChangeListener((button, checked) ->
                     preferences.edit().putBoolean(Hidden.buttonKey(item), checked).apply());
             row.addView(control, new LinearLayout.LayoutParams(0, dp(56), 1));
+            if (Hidden.isExtraDivider(item)) {
+                TextView remove = new TextView(this);
+                remove.setText("✕");
+                remove.setTextSize(20);
+                remove.setTextColor(0xffb6bfce);
+                remove.setGravity(Gravity.CENTER);
+                remove.setOnClickListener(view -> {
+                    order.remove(item);
+                    preferences.edit()
+                            .remove(Hidden.buttonKey(item))
+                            .putString(Hidden.BUTTON_ORDER_KEY, String.join(",", order))
+                            .apply();
+                    drawBottomBarEditor(panel, order);
+                });
+                row.addView(remove, new LinearLayout.LayoutParams(dp(48), dp(56)));
+            }
             TextView handle = new TextView(this);
             handle.setText("☰");
             handle.setTextSize(24);

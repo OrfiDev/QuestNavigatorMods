@@ -616,32 +616,24 @@ final class NavigatorLayout {
 
         module.hook(bar).intercept(chain -> {
             List<?> supplied = (List<?>) chain.getArg(suppliedArg);
-            List<Object> candidates = new ArrayList<>(supplied);
-            if (buttonShown("DIVIDER") && !supplied.isEmpty()) {
+            Map<String, Object> byName = new java.util.HashMap<>();
+            for (Object item : supplied) byName.put(((Enum<?>) item).name(), item);
+            if (!supplied.isEmpty()) {
                 for (Object item : ((Enum<?>) supplied.get(0)).getDeclaringClass().getEnumConstants()) {
-                    if (((Enum<?>) item).name().equals("DIVIDER") && !candidates.contains(item)) {
-                        candidates.add(item);
+                    if (((Enum<?>) item).name().equals("DIVIDER")) {
+                        byName.putIfAbsent("DIVIDER", item);
                         break;
                     }
                 }
             }
-            List<Object> visible = new ArrayList<>(candidates.size());
-            for (Object item : candidates) {
-                String name = ((Enum<?>) item).name();
-                if (!Hidden.BUTTONS.contains(name) || buttonShown(name)) visible.add(item);
-            }
             List<String> order = Hidden.buttonOrder(settings.getString(Hidden.BUTTON_ORDER_KEY, null));
-            List<Object> orderedButtons = visible.stream()
-                    .filter(item -> Hidden.BUTTONS.contains(((Enum<?>) item).name()))
-                    .sorted((left, right) -> Integer.compare(
-                            order.indexOf(((Enum<?>) left).name()),
-                            order.indexOf(((Enum<?>) right).name())))
-                    .toList();
-            int nextButton = 0;
-            for (int i = 0; i < visible.size(); i++) {
-                if (Hidden.BUTTONS.contains(((Enum<?>) visible.get(i)).name())) {
-                    visible.set(i, orderedButtons.get(nextButton++));
-                }
+            List<Object> visible = new ArrayList<>(order.size());
+            for (String name : order) {
+                Object item = Hidden.isDivider(name) ? byName.get("DIVIDER") : byName.get(name);
+                if (item != null && buttonShown(name)) visible.add(item);
+            }
+            for (Object item : supplied) {
+                if (!Hidden.BUTTONS.contains(((Enum<?>) item).name())) visible.add(item);
             }
 
             Object[] args = chain.getArgs().toArray();

@@ -57,6 +57,18 @@ final class Hidden {
         return "show_button_" + button;
     }
 
+    static boolean isDivider(String name) {
+        return "DIVIDER".equals(name) || isExtraDivider(name);
+    }
+
+    static boolean isExtraDivider(String name) {
+        return name.startsWith("DIVIDER_") && name.length() > "DIVIDER_".length();
+    }
+
+    static boolean isButton(String name) {
+        return BUTTONS.contains(name) || isExtraDivider(name);
+    }
+
     /** On shows it and off hides it, so these are the positions a switch starts in. */
     static boolean tabShown(String tab) {
         return !TABS_OFF.contains(tab);
@@ -70,7 +82,7 @@ final class Hidden {
         var order = new java.util.ArrayList<String>();
         if (saved != null) {
             for (String name : saved.split(",")) {
-                if (BUTTONS.contains(name) && !order.contains(name)) order.add(name);
+                if (isButton(name) && !order.contains(name)) order.add(name);
             }
         }
         if (!order.isEmpty() && !order.contains("DIVIDER")) {
